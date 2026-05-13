@@ -1,5 +1,6 @@
 import { chromium } from "playwright";
 import { callGroq } from "./aiClient.js";
+import { launchBrowser } from "../browser.js";
 
 /**
  * AI-Powered Form Tester Service
@@ -480,6 +481,7 @@ async function testFormPage(browser, formPage, customPlan = null, dedupContext =
     submitClicked: false,
     aiAnalysis: null,
     error: null,
+    extractedForm: null, // raw DOM form structure (inputs/buttons), set after extractPageFormData
   };
 
   let page = null;
@@ -577,6 +579,25 @@ async function testFormPage(browser, formPage, customPlan = null, dedupContext =
     }
 
     console.log(`[FlowAI] Found ${formData.forms[0].inputs.length} inputs and ${formData.forms[0].buttons.length} buttons`);
+
+    // Expose raw extracted form so the orchestrator can build stable entity keys
+    // that don't depend on AI being available
+    result.extractedForm = {
+      inputs: formData.forms[0].inputs.map((i) => ({
+        name: i.name,
+        id: i.id,
+        type: i.type,
+        label: i.label,
+        placeholder: i.placeholder,
+        required: i.required,
+        selector: i.selector,
+      })),
+      buttons: formData.forms[0].buttons.map((b) => ({
+        text: b.text,
+        type: b.type,
+        selector: b.selector,
+      })),
+    };
 
     // Use custom plan if provided, otherwise get AI plan
     let aiPlan;
@@ -1027,18 +1048,7 @@ export async function testForms(formPages, { headless = true, customPlan = null 
   try {
     // Launch browser with longer timeout
     console.log(`[FlowAI] Launching browser...`);
-    try {
-      browser = await chromium.launch({ 
-        headless, 
-        channel: "msedge",
-        timeout: 60000,
-      });
-    } catch {
-      browser = await chromium.launch({ 
-        headless,
-        timeout: 60000,
-      });
-    }
+    browser = await launchBrowser({ headless, timeout: 60000 });
     console.log(`[FlowAI] Browser launched`);
 
     // Test each form page sequentially

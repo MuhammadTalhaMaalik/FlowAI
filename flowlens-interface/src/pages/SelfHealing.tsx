@@ -1,331 +1,443 @@
-import { useState } from "react";
-import { CheckCircle2, XCircle, TestTube2, AlertCircle } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Wrench,
+  Plus,
+  Minus,
+  Loader2,
+  RefreshCw,
+} from "lucide-react";
 import { DashboardLayout } from "@/components/DashboardLayout";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Card } from "@/components/ui/card";
-import { Dialog, DialogContent } from "@/components/ui/dialog";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 
-interface HealingEvent {
-  id: string;
-  workflowId: string;
-  stepName: string;
-  issueType: string;
-  timestamp: string;
-  status: "suggested" | "accepted" | "rejected" | "applied";
-  oldSelector: string;
-  newSelector: string;
-  confidence: number;
-  beforeScreenshot?: string;
-  afterScreenshot?: string;
+const API_BASE = (import.meta.env.VITE_API_BASE || "/api").replace(/\/$/, "");
+
+type RunSummary = {
+  id: number;
+  site_id: number;
+  started_at: string;
+  finished_at: string | null;
+  status: string;
+  summary: {
+    forms?: { passed: number; failed: number; inconclusive: number; errors: number };
+    buttons?: { tested: number; passed: number; failed: number; errors: number };
+    workflows?: { discovered: number; executed: number; passed: number; failed: number };
+    links?: { working: number; broken: number; redirected: number; errors: number };
+    perf?: { tested: number; good: number; needsImprovement: number; poor: number };
+    responsive?: { tested: number; passed: number; warnings: number; failed: number };
+    changes?: {
+      total: number;
+      regressed: number;
+      fixed: number;
+      structural: number;
+      new: number;
+      gone: number;
+    };
+  };
+  sites?: { base_url: string; name: string | null };
+};
+
+type Entity = {
+  id: number;
+  kind: string;
+  key: string;
+  url: string | null;
+  label: string | null;
+};
+
+type Change = {
+  id: number;
+  run_id: number;
+  entity_id: number;
+  change_type: string;
+  detail: Record<string, unknown>;
+  created_at: string;
+  entities: Entity;
+};
+
+type GroupedChanges = {
+  regressed: Change[];
+  fixed: Change[];
+  structural: Change[];
+  new: Change[];
+  gone: Change[];
+};
+
+const EMPTY_GROUP: GroupedChanges = {
+  regressed: [],
+  fixed: [],
+  structural: [],
+  new: [],
+  gone: [],
+};
+
+function timeAgo(iso: string): string {
+  const diff = Date.now() - new Date(iso).getTime();
+  const s = Math.floor(diff / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
 }
 
-const mockEvents: HealingEvent[] = [
-  {
-    id: "1",
-    workflowId: "WF-001",
-    stepName: "Click Login Button",
-    issueType: "Selector Changed",
-    timestamp: "2024-03-15 14:32",
-    status: "suggested",
-    oldSelector: "#login-btn",
-    newSelector: "[data-testid='login-button']",
-    confidence: 0.95,
-  },
-  {
-    id: "2",
-    workflowId: "WF-002",
-    stepName: "Fill Email Field",
-    issueType: "Element Not Found",
-    timestamp: "2024-03-15 13:15",
-    status: "accepted",
-    oldSelector: "input[name='email']",
-    newSelector: "input[type='email'][aria-label='Email']",
-    confidence: 0.88,
-  },
-  {
-    id: "3",
-    workflowId: "WF-001",
-    stepName: "Verify Dashboard",
-    issueType: "Timeout",
-    timestamp: "2024-03-15 12:45",
-    status: "applied",
-    oldSelector: ".dashboard-container",
-    newSelector: "[role='main'].dashboard",
-    confidence: 0.92,
-  },
-];
+function ChangeRow({ change }: { change: Change }) {
+  const e = change.entities;
+  const detail = change.detail || {};
 
-const SelfHealing = () => {
-  const [selectedEvent, setSelectedEvent] = useState<HealingEvent>(mockEvents[0]);
-  const [showMobileDetail, setShowMobileDetail] = useState(false);
-  const [showConfetti, setShowConfetti] = useState(false);
-  const [events, setEvents] = useState(mockEvents);
+  let description: React.ReactNode = null;
+  switch (change.change_type) {
+    case "regressed":
+      description = (
+        <span>
+          Was passing, now <b>{String(detail.to || "failing")}</b>
+          {detail.reason ? ` — ${String(detail.reason)}` : ""}
+        </span>
+      );
+      break;
+    case "fixed":
+      description = (
+        <span>
+          Was {String(detail.from || "failing")}, now <b>passing</b>
+        </span>
+      );
+      break;
+    case "selector_changed": {
+      const changes =
+        (detail.changes as { field: string; before: string; after: string }[]) || [];
+      description = (
+        <div className="space-y-1">
+          {changes.slice(0, 3).map((c, i) => (
+            <div key={i} className="text-xs font-mono">
+              <span className="text-muted-foreground">{c.field}: </span>
+              <span className="line-through text-destructive/70">{c.before}</span>
+              {" → "}
+              <span className="text-success">{c.after}</span>
+            </div>
+          ))}
+        </div>
+      );
+      break;
+    }
+    case "fields_added":
+      description = <span>Added fields: {(detail.fields as string[])?.join(", ")}</span>;
+      break;
+    case "fields_removed":
+      description = <span>Removed fields: {(detail.fields as string[])?.join(", ")}</span>;
+      break;
+    case "submit_changed":
+      description = (
+        <span>
+          Submit selector changed:{" "}
+          <span className="font-mono text-xs">
+            {String(detail.before)} → {String(detail.after)}
+          </span>
+        </span>
+      );
+      break;
+    case "new":
+      description = <span>First time seen — {String(detail.status || "")}</span>;
+      break;
+    case "gone":
+      description = (
+        <span>Not found in this run (was {String(detail.lastStatus || "—")})</span>
+      );
+      break;
+    default:
+      description = <span>{JSON.stringify(detail)}</span>;
+  }
 
-  const statusConfig = {
-    suggested: { color: "bg-info text-info-foreground", icon: AlertCircle },
-    accepted: { color: "bg-success text-success-foreground", icon: CheckCircle2 },
-    rejected: { color: "bg-destructive text-destructive-foreground", icon: XCircle },
-    applied: { color: "bg-primary text-primary-foreground", icon: CheckCircle2 },
+  return (
+    <div className="border border-border rounded-lg p-4 space-y-2 bg-background">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0 flex-1">
+          <div className="font-medium truncate">{e?.label || e?.url || `Entity #${e?.id}`}</div>
+          {e?.url && (
+            <a
+              href={e.url}
+              target="_blank"
+              rel="noreferrer"
+              className="text-xs text-muted-foreground hover:underline truncate block"
+            >
+              {e.url}
+            </a>
+          )}
+        </div>
+        <Badge variant="outline" className="capitalize shrink-0">
+          {e?.kind}
+        </Badge>
+      </div>
+      <div className="text-sm">{description}</div>
+    </div>
+  );
+}
+
+function Section({
+  title,
+  icon,
+  color,
+  changes,
+  emptyText,
+}: {
+  title: string;
+  icon: React.ReactNode;
+  color: string;
+  changes: Change[];
+  emptyText: string;
+}) {
+  return (
+    <Card className="shadow-elegant border-border">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <span className={color}>{icon}</span>
+          {title}
+          <Badge variant="outline">{changes.length}</Badge>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {changes.length === 0 ? (
+          <p className="text-sm text-muted-foreground">{emptyText}</p>
+        ) : (
+          changes.map((c) => <ChangeRow key={c.id} change={c} />)
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+export default function SelfHealing() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialRunId = searchParams.get("runId");
+  const [runs, setRuns] = useState<RunSummary[]>([]);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRunId);
+  const [changes, setChanges] = useState<GroupedChanges>(EMPTY_GROUP);
+  const [runDetails, setRunDetails] = useState<RunSummary | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const fetchRuns = async () => {
+    try {
+      const resp = await fetch(`${API_BASE}/runs`);
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error || "Failed to load runs");
+      setRuns(data.runs || []);
+      if (!selectedRunId && data.runs?.[0]?.id) {
+        setSelectedRunId(String(data.runs[0].id));
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    }
   };
 
-  const getConfidenceColor = (confidence: number) => {
-    if (confidence >= 0.9) return "text-success";
-    if (confidence >= 0.7) return "text-warning";
-    return "text-destructive";
+  const fetchChanges = async (runId: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [changesResp, runResp] = await Promise.all([
+        fetch(`${API_BASE}/runs/${runId}/changes`),
+        fetch(`${API_BASE}/runs/${runId}`),
+      ]);
+      const changesData = await changesResp.json();
+      const runData = await runResp.json();
+      if (!changesResp.ok) throw new Error(changesData?.error || "Failed to load changes");
+      setChanges({ ...EMPTY_GROUP, ...changesData });
+      setRunDetails(runData);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const handleAccept = (eventId: string) => {
-    setEvents(events.map((e) => (e.id === eventId ? { ...e, status: "accepted" as const } : e)));
-    setShowConfetti(true);
-    setTimeout(() => setShowConfetti(false), 1000);
-  };
+  useEffect(() => {
+    fetchRuns();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const handleReject = (eventId: string) => {
-    setEvents(events.map((e) => (e.id === eventId ? { ...e, status: "rejected" as const } : e)));
-  };
+  useEffect(() => {
+    if (selectedRunId) {
+      fetchChanges(selectedRunId);
+      setSearchParams({ runId: selectedRunId });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedRunId]);
+
+  const totals = useMemo(
+    () => ({
+      regressed: changes.regressed.length,
+      fixed: changes.fixed.length,
+      structural: changes.structural.length,
+      new: changes.new.length,
+      gone: changes.gone.length,
+    }),
+    [changes]
+  );
 
   return (
     <DashboardLayout>
-      <div className="min-h-screen bg-background">
-        <div className="p-6 space-y-6">
-          <div className="flex items-center justify-between">
-            <h1 className="text-3xl font-bold">Self-Healing</h1>
-            <div className="flex gap-4 text-sm">
-              <div className="flex items-center gap-2">
-                <div className="w-3 h-3 bg-success rounded-full" />
-                <span>
-                  {events.filter((e) => e.status === "accepted" || e.status === "applied").length}{" "}
-                  Accepted
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="w-3 h-3 bg-info rounded-full" />
-                <span>{events.filter((e) => e.status === "suggested").length} Pending</span>
-              </div>
-            </div>
+      <div className="p-8 space-y-6 animate-fade-in">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h1 className="text-3xl font-bold mb-2 flex items-center gap-3">
+              <Wrench className="h-8 w-8 text-primary" />
+              Changes & Self-Healing
+            </h1>
+            <p className="text-muted-foreground">
+              What changed since the last tracked run — regressions, fixes, and structural drift.
+            </p>
           </div>
-
-          <div className="flex flex-col lg:flex-row gap-6 h-[calc(100vh-180px)]">
-            {/* Left Panel - Events List */}
-            <div className="w-full lg:w-96 space-y-3 overflow-y-auto">
-              {events.map((event, index) => {
-                const StatusIcon = statusConfig[event.status].icon;
-                return (
-                  <Card
-                    key={event.id}
-                    className={`p-4 cursor-pointer transition-all duration-200 animate-fade-in-up hover:shadow-md hover:-translate-y-1 ${
-                      selectedEvent.id === event.id ? "border-primary shadow-lg" : ""
-                    }`}
-                    style={{ animationDelay: `${index * 100}ms` }}
-                    onClick={() => {
-                      setSelectedEvent(event);
-                      if (window.innerWidth < 1024) setShowMobileDetail(true);
-                    }}
-                  >
-                    <div className="flex items-start justify-between mb-2">
-                      <div className="flex-1">
-                        <div className="flex items-center gap-2 mb-1">
-                          <StatusIcon className="h-4 w-4" />
-                          <span className="font-semibold text-sm">{event.workflowId}</span>
-                        </div>
-                        <p className="font-medium">{event.stepName}</p>
-                      </div>
-                      <Badge className={statusConfig[event.status].color}>{event.status}</Badge>
-                    </div>
-                    <div className="space-y-1 text-sm text-muted-foreground">
-                      <p>Issue: {event.issueType}</p>
-                      <p>{event.timestamp}</p>
-                    </div>
-                  </Card>
-                );
-              })}
-            </div>
-
-            {/* Right Panel - Detail View */}
-            <Card className="hidden lg:flex flex-1 p-6 flex-col overflow-y-auto">
-              <h2 className="text-xl font-semibold mb-4">Healing Details</h2>
-
-              <div className="space-y-6">
-                {/* Overview */}
-                <div>
-                  <h3 className="text-sm font-medium text-muted-foreground mb-2">Overview</h3>
-                  <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <p className="text-sm text-muted-foreground">Workflow ID</p>
-                      <p className="font-medium">{selectedEvent.workflowId}</p>
-                    </div>
-                    <div>
-                      <p className="text-sm text-muted-foreground">Step</p>
-                      <p className="font-medium">{selectedEvent.stepName}</p>
-                    </div>
-                    <div>
-                      <p className="text-sm text-muted-foreground">Issue Type</p>
-                      <p className="font-medium">{selectedEvent.issueType}</p>
-                    </div>
-                    <div>
-                      <p className="text-sm text-muted-foreground">Timestamp</p>
-                      <p className="font-medium">{selectedEvent.timestamp}</p>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Screenshots */}
-                <div>
-                  <h3 className="text-sm font-medium text-muted-foreground mb-2">
-                    Visual Comparison
-                  </h3>
-                  <div className="grid grid-cols-2 gap-4">
-                    <div className="space-y-2">
-                      <p className="text-sm font-medium">Before</p>
-                      <div className="aspect-video rounded-lg border bg-muted flex items-center justify-center text-muted-foreground">
-                        Screenshot Preview
-                      </div>
-                    </div>
-                    <div className="space-y-2">
-                      <p className="text-sm font-medium">After</p>
-                      <div className="aspect-video rounded-lg border bg-muted flex items-center justify-center text-muted-foreground">
-                        Screenshot Preview
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Selectors */}
-                <div>
-                  <h3 className="text-sm font-medium text-muted-foreground mb-2">
-                    Selector Changes
-                  </h3>
-                  <div className="space-y-4">
-                    <div className="rounded-lg border p-4 bg-destructive/5">
-                      <p className="text-sm font-medium mb-1 flex items-center gap-2">
-                        <XCircle className="h-4 w-4 text-destructive" />
-                        Old Selector
-                      </p>
-                      <code className="text-sm font-mono">{selectedEvent.oldSelector}</code>
-                    </div>
-                    <div className="rounded-lg border p-4 bg-success/5">
-                      <p className="text-sm font-medium mb-1 flex items-center gap-2">
-                        <CheckCircle2 className="h-4 w-4 text-success" />
-                        Suggested Selector
-                      </p>
-                      <code className="text-sm font-mono">{selectedEvent.newSelector}</code>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Confidence Score */}
-                <div>
-                  <h3 className="text-sm font-medium text-muted-foreground mb-2">
-                    Confidence Score
-                  </h3>
-                  <div className="flex items-center gap-4">
-                    <div className="flex-1 h-2 bg-muted rounded-full overflow-hidden">
-                      <div
-                        className="h-full bg-gradient-to-r from-destructive via-warning to-success transition-all duration-500"
-                        style={{ width: `${selectedEvent.confidence * 100}%` }}
-                      />
-                    </div>
-                    <span
-                      className={`text-xl font-bold ${getConfidenceColor(selectedEvent.confidence)}`}
-                    >
-                      {Math.round(selectedEvent.confidence * 100)}%
-                    </span>
-                  </div>
-                </div>
-
-                {/* Actions */}
-                {selectedEvent.status === "suggested" && (
-                  <div className="flex gap-3">
-                    <Button
-                      className="flex-1"
-                      variant="default"
-                      onClick={() => handleAccept(selectedEvent.id)}
-                    >
-                      <CheckCircle2 className="h-4 w-4 mr-2" />
-                      Accept
-                    </Button>
-                    <Button
-                      className="flex-1"
-                      variant="outline"
-                      onClick={() => handleReject(selectedEvent.id)}
-                    >
-                      <XCircle className="h-4 w-4 mr-2" />
-                      Reject
-                    </Button>
-                    <Button variant="outline">
-                      <TestTube2 className="h-4 w-4 mr-2" />
-                      Test Fix
-                    </Button>
-                  </div>
-                )}
-              </div>
-            </Card>
-          </div>
+          <Button
+            variant="outline"
+            onClick={() => {
+              fetchRuns();
+              if (selectedRunId) fetchChanges(selectedRunId);
+            }}
+          >
+            <RefreshCw className="h-4 w-4" />
+            Refresh
+          </Button>
         </div>
 
-        {/* Confetti Animation */}
-        {showConfetti && (
-          <div className="fixed inset-0 pointer-events-none z-50 flex items-center justify-center">
-            {[...Array(20)].map((_, i) => (
-              <div
-                key={i}
-                className="absolute w-2 h-2 bg-primary rounded-full animate-pulse"
-                style={{
-                  left: `${50 + Math.random() * 10 - 5}%`,
-                  top: `${50 + Math.random() * 10 - 5}%`,
-                  animation: `fade-in 1s ease-out ${i * 0.05}s forwards`,
-                  opacity: 0,
-                }}
-              />
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Mobile Detail Modal */}
-      <Dialog open={showMobileDetail} onOpenChange={setShowMobileDetail}>
-        <DialogContent className="max-w-full h-[80vh] overflow-y-auto">
-          <div className="space-y-6">
-            <div>
-              <h3 className="text-sm font-medium text-muted-foreground mb-2">Overview</h3>
-              <div className="space-y-2">
-                <div>
-                  <p className="text-sm text-muted-foreground">Workflow ID</p>
-                  <p className="font-medium">{selectedEvent.workflowId}</p>
-                </div>
-                <div>
-                  <p className="text-sm text-muted-foreground">Step</p>
-                  <p className="font-medium">{selectedEvent.stepName}</p>
-                </div>
-              </div>
+        {/* Run picker */}
+        <Card className="shadow-elegant border-border">
+          <CardContent className="pt-6 flex items-center gap-4 flex-wrap">
+            <div className="flex-1 min-w-[300px]">
+              <Select
+                value={selectedRunId || ""}
+                onValueChange={(v) => setSelectedRunId(v)}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Select a run" />
+                </SelectTrigger>
+                <SelectContent>
+                  {runs.map((r) => (
+                    <SelectItem key={r.id} value={String(r.id)}>
+                      #{r.id} · {r.sites?.base_url || "—"} · {timeAgo(r.started_at)} · {r.status}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
-            <div>
-              <h3 className="text-sm font-medium text-muted-foreground mb-2">Selectors</h3>
-              <div className="space-y-3">
-                <div className="rounded-lg border p-3 bg-destructive/5">
-                  <p className="text-sm font-medium mb-1">Old</p>
-                  <code className="text-xs font-mono">{selectedEvent.oldSelector}</code>
-                </div>
-                <div className="rounded-lg border p-3 bg-success/5">
-                  <p className="text-sm font-medium mb-1">New</p>
-                  <code className="text-xs font-mono">{selectedEvent.newSelector}</code>
-                </div>
-              </div>
-            </div>
-            {selectedEvent.status === "suggested" && (
-              <div className="flex flex-col gap-2">
-                <Button onClick={() => handleAccept(selectedEvent.id)}>Accept</Button>
-                <Button variant="outline" onClick={() => handleReject(selectedEvent.id)}>
-                  Reject
-                </Button>
+            {runDetails?.summary && (
+              <div className="flex items-center gap-2 text-xs flex-wrap">
+                {runDetails.summary.forms && (
+                  <Badge variant="outline">
+                    Forms: {runDetails.summary.forms.passed}✓ / {runDetails.summary.forms.failed}✗
+                  </Badge>
+                )}
+                {runDetails.summary.buttons && runDetails.summary.buttons.tested > 0 && (
+                  <Badge variant="outline">
+                    Buttons: {runDetails.summary.buttons.passed}✓ / {runDetails.summary.buttons.failed}✗
+                  </Badge>
+                )}
+                {runDetails.summary.workflows && runDetails.summary.workflows.executed > 0 && (
+                  <Badge variant="outline">
+                    Workflows: {runDetails.summary.workflows.passed}✓ / {runDetails.summary.workflows.failed}✗
+                  </Badge>
+                )}
+                {runDetails.summary.links && (
+                  <Badge variant="outline">
+                    Links: {runDetails.summary.links.working}✓ / {runDetails.summary.links.broken}✗
+                  </Badge>
+                )}
+                {runDetails.summary.perf && runDetails.summary.perf.tested > 0 && (
+                  <Badge variant="outline">
+                    Perf: {runDetails.summary.perf.good} good / {runDetails.summary.perf.poor} poor
+                  </Badge>
+                )}
+                {runDetails.summary.responsive && runDetails.summary.responsive.tested > 0 && (
+                  <Badge variant="outline">
+                    Responsive: {runDetails.summary.responsive.passed}✓ / {runDetails.summary.responsive.failed}✗
+                  </Badge>
+                )}
               </div>
             )}
+          </CardContent>
+        </Card>
+
+        {error && (
+          <div className="text-sm text-destructive bg-destructive/10 p-3 rounded-lg">{error}</div>
+        )}
+
+        {loading ? (
+          <div className="flex items-center gap-2 text-muted-foreground">
+            <Loader2 className="h-4 w-4 animate-spin" /> Loading changes…
           </div>
-        </DialogContent>
-      </Dialog>
+        ) : (
+          <>
+            {/* Counters */}
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+              {[
+                { label: "Regressed", value: totals.regressed, color: "text-destructive" },
+                { label: "Fixed", value: totals.fixed, color: "text-success" },
+                { label: "Structural", value: totals.structural, color: "text-warning" },
+                { label: "New", value: totals.new, color: "text-primary" },
+                { label: "Gone", value: totals.gone, color: "text-muted-foreground" },
+              ].map((s) => (
+                <Card key={s.label} className="shadow-elegant border-border">
+                  <CardContent className="pt-6">
+                    <div className={`text-3xl font-bold ${s.color}`}>{s.value}</div>
+                    <div className="text-sm text-muted-foreground">{s.label}</div>
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+
+            {/* Sections */}
+            <div className="grid lg:grid-cols-2 gap-6">
+              <Section
+                title="Regressed"
+                icon={<AlertTriangle className="h-5 w-5" />}
+                color="text-destructive"
+                changes={changes.regressed}
+                emptyText="Nothing broke since the previous run."
+              />
+              <Section
+                title="Fixed"
+                icon={<CheckCircle2 className="h-5 w-5" />}
+                color="text-success"
+                changes={changes.fixed}
+                emptyText="Nothing newly passing."
+              />
+              <Section
+                title="Structural changes"
+                icon={<Wrench className="h-5 w-5" />}
+                color="text-warning"
+                changes={changes.structural}
+                emptyText="No selector or field drift detected."
+              />
+              <Section
+                title="New entities"
+                icon={<Plus className="h-5 w-5" />}
+                color="text-primary"
+                changes={changes.new}
+                emptyText="No new pages or forms discovered."
+              />
+              {changes.gone.length > 0 && (
+                <Section
+                  title="Gone"
+                  icon={<Minus className="h-5 w-5" />}
+                  color="text-muted-foreground"
+                  changes={changes.gone}
+                  emptyText="Nothing disappeared."
+                />
+              )}
+            </div>
+          </>
+        )}
+      </div>
     </DashboardLayout>
   );
-};
-
-export default SelfHealing;
+}

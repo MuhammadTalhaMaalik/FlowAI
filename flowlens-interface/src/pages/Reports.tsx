@@ -1,304 +1,244 @@
-import { useState } from "react";
-import { Plus, Settings, Eye, Download, Calendar, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { BarChart3, FileDown, FileText, FileSpreadsheet, ExternalLink, RefreshCw, Loader2 } from "lucide-react";
 import { DashboardLayout } from "@/components/DashboardLayout";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogFooter,
-} from "@/components/ui/dialog";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 
-interface Widget {
-  id: string;
-  type: "line-chart" | "bar-chart" | "pie-chart" | "kpi-card" | "data-table";
-  title: string;
-  col: number;
-  row: number;
-  width: number;
-  height: number;
+const API_BASE = (import.meta.env.VITE_API_BASE || "/api").replace(/\/$/, "");
+
+type RunListEntry = {
+  id: number;
+  site_id: number;
+  started_at: string;
+  finished_at: string | null;
+  status: string;
+  summary: {
+    forms?: { passed: number; failed: number; inconclusive: number; errors: number };
+    buttons?: { tested: number; passed: number; failed: number; errors: number };
+    workflows?: { discovered: number; executed: number; passed: number; failed: number };
+    links?: { working: number; broken: number; redirected: number; errors: number };
+    perf?: { tested: number; good: number; needsImprovement: number; poor: number };
+    responsive?: { tested: number; passed: number; warnings: number; failed: number };
+    changes?: { total: number; regressed: number; fixed: number; structural: number; new: number; gone: number };
+    bugs?: { open: number; resolved: number };
+  };
+  sites?: { base_url: string; name: string | null };
+};
+
+function timeAgo(iso: string): string {
+  const diff = Date.now() - new Date(iso).getTime();
+  const s = Math.floor(diff / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
 }
 
-const Reports = () => {
-  const [widgets, setWidgets] = useState<Widget[]>([
-    { id: "1", type: "kpi-card", title: "Total Tests", col: 0, row: 0, width: 1, height: 1 },
-    { id: "2", type: "kpi-card", title: "Pass Rate", col: 1, row: 0, width: 1, height: 1 },
-    { id: "3", type: "line-chart", title: "Test Trends", col: 0, row: 1, width: 2, height: 2 },
-    { id: "4", type: "bar-chart", title: "Top Failures", col: 2, row: 0, width: 1, height: 2 },
-  ]);
-  const [showAddWidget, setShowAddWidget] = useState(false);
-  const [showExportModal, setShowExportModal] = useState(false);
-  const [exportProgress, setExportProgress] = useState(0);
-  const [showShimmer, setShowShimmer] = useState(false);
+function fmtDuration(start: string, end: string | null): string {
+  if (!end) return "—";
+  const ms = new Date(end).getTime() - new Date(start).getTime();
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
+}
 
-  const widgetTypes = [
-    { value: "line-chart", label: "Line Chart" },
-    { value: "bar-chart", label: "Bar Chart" },
-    { value: "pie-chart", label: "Pie Chart" },
-    { value: "kpi-card", label: "KPI Card" },
-    { value: "data-table", label: "Data Table" },
-  ];
+function downloadUrl(runId: number, fmt: "pdf" | "csv") {
+  return `${API_BASE}/runs/${runId}/report.${fmt}`;
+}
 
-  const handleAddWidget = (type: string) => {
-    const newWidget: Widget = {
-      id: Date.now().toString(),
-      type: type as Widget["type"],
-      title: `New ${type.replace("-", " ")}`,
-      col: 0,
-      row: Math.max(...widgets.map((w) => w.row + w.height), 0),
-      width: 1,
-      height: 1,
-    };
-    setWidgets([...widgets, newWidget]);
-    setShowAddWidget(false);
+export default function Reports() {
+  const [runs, setRuns] = useState<RunListEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [pdfLoadingId, setPdfLoadingId] = useState<number | null>(null);
+
+  const fetchRuns = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const resp = await fetch(`${API_BASE}/runs`);
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error || "Failed to load runs");
+      setRuns(data.runs || []);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const handleRemoveWidget = (id: string) => {
-    setWidgets(widgets.filter((w) => w.id !== id));
-  };
+  useEffect(() => {
+    fetchRuns();
+  }, []);
 
-  const handleExport = () => {
-    setExportProgress(0);
-    const interval = setInterval(() => {
-      setExportProgress((prev) => {
-        if (prev >= 100) {
-          clearInterval(interval);
-          setShowShimmer(true);
-          setTimeout(() => {
-            setShowShimmer(false);
-            setShowExportModal(false);
-          }, 1000);
-          return 100;
-        }
-        return prev + 10;
-      });
-    }, 200);
-  };
-
-  const renderWidgetContent = (widget: Widget) => {
-    switch (widget.type) {
-      case "kpi-card":
-        return (
-          <div className="flex flex-col items-center justify-center h-full">
-            <p className="text-4xl font-bold">1,247</p>
-            <p className="text-sm text-muted-foreground mt-2">+12% from last week</p>
-          </div>
-        );
-      case "line-chart":
-        return (
-          <div className="h-full flex items-end justify-around gap-2 p-4">
-            {[40, 65, 55, 80, 70, 90, 85].map((height, i) => (
-              <div
-                key={i}
-                className="flex-1 bg-primary/20 rounded-t transition-all duration-300"
-                style={{ height: `${height}%` }}
-              />
-            ))}
-          </div>
-        );
-      case "bar-chart":
-        return (
-          <div className="h-full flex flex-col justify-around gap-2 p-4">
-            {[70, 85, 60, 90, 75].map((width, i) => (
-              <div key={i} className="flex items-center gap-2">
-                <span className="text-xs text-muted-foreground w-16">Item {i + 1}</span>
-                <div
-                  className="h-6 bg-accent rounded transition-all duration-300"
-                  style={{ width: `${width}%` }}
-                />
-              </div>
-            ))}
-          </div>
-        );
-      case "pie-chart":
-        return (
-          <div className="h-full flex items-center justify-center">
-            <div className="w-32 h-32 rounded-full bg-gradient-to-br from-primary via-accent to-success" />
-          </div>
-        );
-      case "data-table":
-        return (
-          <div className="p-4 space-y-2 text-sm">
-            {["Row 1", "Row 2", "Row 3"].map((row, i) => (
-              <div key={i} className="flex justify-between py-2 border-b">
-                <span>{row}</span>
-                <span className="text-muted-foreground">Value {i + 1}</span>
-              </div>
-            ))}
-          </div>
-        );
+  const exportPdf = async (runId: number) => {
+    setPdfLoadingId(runId);
+    try {
+      const resp = await fetch(downloadUrl(runId, "pdf"));
+      if (!resp.ok) throw new Error(`PDF generation failed (${resp.status})`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `flowai-run-${runId}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setPdfLoadingId(null);
     }
   };
 
   return (
     <DashboardLayout>
-      <div className="min-h-screen bg-background">
-        <div className="p-6 space-y-6">
-          {/* Header */}
-          <div className="flex items-center justify-between">
-            <h1 className="text-3xl font-bold">Reports & Dashboards</h1>
-            <div className="flex gap-2">
-              <Button variant="outline">
-                <Eye className="h-4 w-4 mr-2" />
-                Preview
-              </Button>
-              <Button variant="outline" onClick={() => setShowExportModal(true)}>
-                <Download className="h-4 w-4 mr-2" />
-                Export
-              </Button>
-              <Button onClick={() => setShowAddWidget(true)}>
-                <Plus className="h-4 w-4 mr-2" />
-                Add Widget
-              </Button>
-            </div>
+      <div className="p-8 space-y-6 animate-fade-in">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h1 className="text-3xl font-bold mb-2 flex items-center gap-3">
+              <BarChart3 className="h-8 w-8 text-primary" />
+              Reports
+            </h1>
+            <p className="text-muted-foreground">
+              Export tracked-run results as HTML, PDF, or CSV.
+            </p>
           </div>
-
-          {/* Widget Grid */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 auto-rows-fr">
-            {widgets.map((widget, index) => (
-              <Card
-                key={widget.id}
-                className={`p-6 relative group animate-scale-in ${
-                  widget.type === "line-chart" ? "md:col-span-2" : ""
-                } ${widget.type === "bar-chart" ? "lg:row-span-2" : ""}`}
-                style={{ animationDelay: `${index * 100}ms` }}
-              >
-                <div className="flex items-center justify-between mb-4">
-                  <h3 className="font-semibold">{widget.title}</h3>
-                  <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                    <Button size="icon" variant="ghost" className="h-8 w-8">
-                      <Settings className="h-4 w-4" />
-                    </Button>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="h-8 w-8 text-destructive"
-                      onClick={() => handleRemoveWidget(widget.id)}
-                    >
-                      <X className="h-4 w-4" />
-                    </Button>
-                  </div>
-                </div>
-                {renderWidgetContent(widget)}
-              </Card>
-            ))}
-          </div>
-
-          {/* Mobile Add Widget Button */}
-          <Button
-            className="fixed bottom-6 right-6 rounded-full h-14 w-14 shadow-lg md:hidden"
-            onClick={() => setShowAddWidget(true)}
-          >
-            <Plus className="h-6 w-6" />
+          <Button variant="outline" onClick={fetchRuns} disabled={loading}>
+            <RefreshCw className="h-4 w-4" /> Refresh
           </Button>
         </div>
+
+        {error && (
+          <div className="text-sm text-destructive bg-destructive/10 p-3 rounded-lg">{error}</div>
+        )}
+
+        <Card className="shadow-elegant border-border">
+          <CardHeader>
+            <CardTitle className="text-base">
+              {loading ? "Loading…" : `${runs.length} run${runs.length === 1 ? "" : "s"}`}
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-[60px]">Run</TableHead>
+                  <TableHead>Site</TableHead>
+                  <TableHead className="w-[120px]">Started</TableHead>
+                  <TableHead className="w-[90px]">Duration</TableHead>
+                  <TableHead>Summary</TableHead>
+                  <TableHead className="w-[340px] text-right">Export</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {runs.length === 0 && !loading && (
+                  <TableRow>
+                    <TableCell colSpan={6} className="text-center text-muted-foreground py-8">
+                      No runs yet. Trigger a tracked test from the Crawl & Detect page.
+                    </TableCell>
+                  </TableRow>
+                )}
+                {runs.map((r) => {
+                  const s = r.summary || {};
+                  return (
+                    <TableRow key={r.id}>
+                      <TableCell className="font-mono">#{r.id}</TableCell>
+                      <TableCell>
+                        <div className="truncate max-w-[280px]">{r.sites?.base_url || "—"}</div>
+                        <Badge variant="outline" className="mt-1 capitalize">{r.status}</Badge>
+                      </TableCell>
+                      <TableCell className="text-sm text-muted-foreground">
+                        {timeAgo(r.started_at)}
+                      </TableCell>
+                      <TableCell className="text-sm font-mono">
+                        {fmtDuration(r.started_at, r.finished_at)}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-wrap gap-1">
+                          {s.forms && (
+                            <Badge variant="outline" className="text-xs">
+                              F: {s.forms.passed}✓/{s.forms.failed}✗
+                            </Badge>
+                          )}
+                          {s.buttons && s.buttons.tested > 0 && (
+                            <Badge variant="outline" className="text-xs">
+                              B: {s.buttons.passed}✓/{s.buttons.failed}✗
+                            </Badge>
+                          )}
+                          {s.workflows && s.workflows.executed > 0 && (
+                            <Badge variant="outline" className="text-xs">
+                              W: {s.workflows.passed}✓/{s.workflows.failed}✗
+                            </Badge>
+                          )}
+                          {s.links && (
+                            <Badge variant="outline" className="text-xs">
+                              L: {s.links.working}✓/{s.links.broken}✗
+                            </Badge>
+                          )}
+                          {s.changes && s.changes.total > 0 && (
+                            <Badge variant="outline" className="text-xs bg-warning/10">
+                              Δ {s.changes.total}
+                            </Badge>
+                          )}
+                          {s.bugs && s.bugs.open > 0 && (
+                            <Badge variant="outline" className="text-xs bg-destructive/10 text-destructive">
+                              🐞 {s.bugs.open}
+                            </Badge>
+                          )}
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-right space-x-1">
+                        <a
+                          href={`${API_BASE}/runs/${r.id}/report.html`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-block"
+                        >
+                          <Button size="sm" variant="outline">
+                            <ExternalLink className="h-4 w-4" />
+                            HTML
+                          </Button>
+                        </a>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => exportPdf(r.id)}
+                          disabled={pdfLoadingId === r.id}
+                        >
+                          {pdfLoadingId === r.id ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <FileText className="h-4 w-4" />
+                          )}
+                          PDF
+                        </Button>
+                        <a href={downloadUrl(r.id, "csv")} className="inline-block">
+                          <Button size="sm" variant="outline">
+                            <FileSpreadsheet className="h-4 w-4" />
+                            CSV
+                          </Button>
+                        </a>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
       </div>
-
-      {/* Add Widget Modal */}
-      <Dialog open={showAddWidget} onOpenChange={setShowAddWidget}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Add New Widget</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-4 py-4">
-            <div>
-              <label className="text-sm font-medium mb-2 block">Widget Type</label>
-              <Select onValueChange={handleAddWidget}>
-                <SelectTrigger>
-                  <SelectValue placeholder="Select widget type" />
-                </SelectTrigger>
-                <SelectContent>
-                  {widgetTypes.map((type) => (
-                    <SelectItem key={type.value} value={type.value}>
-                      {type.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Export Modal */}
-      <Dialog open={showExportModal} onOpenChange={setShowExportModal}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Export Report</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-4 py-4">
-            <div>
-              <label className="text-sm font-medium mb-2 block">File Format</label>
-              <Select defaultValue="pdf">
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="pdf">PDF</SelectItem>
-                  <SelectItem value="xlsx">Excel (XLSX)</SelectItem>
-                  <SelectItem value="html">HTML</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div>
-              <label className="text-sm font-medium mb-2 block">Date Range</label>
-              <Select defaultValue="last-7">
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="last-7">Last 7 days</SelectItem>
-                  <SelectItem value="last-30">Last 30 days</SelectItem>
-                  <SelectItem value="last-90">Last 90 days</SelectItem>
-                  <SelectItem value="custom">Custom Range</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            {exportProgress > 0 && (
-              <div className="space-y-2">
-                <div className="flex justify-between text-sm">
-                  <span>Exporting...</span>
-                  <span>{exportProgress}%</span>
-                </div>
-                <div className="h-2 bg-muted rounded-full overflow-hidden">
-                  <div
-                    className="h-full bg-gradient-to-r from-primary to-accent transition-all duration-300"
-                    style={{ width: `${exportProgress}%` }}
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setShowExportModal(false)}
-              disabled={exportProgress > 0 && exportProgress < 100}
-            >
-              Cancel
-            </Button>
-            <Button
-              onClick={handleExport}
-              disabled={exportProgress > 0 && exportProgress < 100}
-              className={showShimmer ? "animate-pulse-subtle" : ""}
-            >
-              <Download className="h-4 w-4 mr-2" />
-              Export
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </DashboardLayout>
   );
-};
-
-export default Reports;
+}

@@ -4,6 +4,7 @@
  */
 
 import { chromium } from "playwright";
+import { launchBrowser } from "../browser.js";
 
 /**
  * Performance thresholds based on Google's recommendations
@@ -329,11 +330,7 @@ export async function testPerformance(urls, options = {}) {
 
   try {
     // Launch browser
-    try {
-      browser = await chromium.launch({ headless: true, channel: "msedge" });
-    } catch {
-      browser = await chromium.launch({ headless: true });
-    }
+    browser = await launchBrowser({ headless: true });
 
     const context = await browser.newContext({
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",

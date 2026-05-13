@@ -1,6 +1,7 @@
 import { chromium } from "playwright";
-import { callGroq } from "./aiClient.js";
+import { callGemini } from "./aiGemini.js";
 import { dismissBlockingOverlays } from "./formTester.js";
+import { launchBrowser } from "../browser.js";
 
 const DEFAULT_MAX_STEPS = 12;
 
@@ -676,7 +677,7 @@ RESPOND WITH ONLY THIS JSON (no other text):
 }`;
 
   try {
-    const response = await callGroq(prompt, null);
+    const response = await callGemini(prompt, null);
     const parsed = parseJsonSafe(response);
     
     if (parsed && Array.isArray(parsed.steps)) {
@@ -870,7 +871,7 @@ export async function discoverWorkflows({ url, maxPages = 15 }) {
   try {
     console.log(`[FlowAI] Starting site-wide workflow discovery for: ${url}`);
     
-    browser = await chromium.launch({ headless: true });
+    browser = await launchBrowser({ headless: true });
     const context = await browser.newContext({
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     });
@@ -1074,7 +1075,7 @@ JSON format:
   "description": "human summary of the step"
 }`;
 
-  const response = await callGroq(prompt, null);
+  const response = await callGemini(prompt, null);
   const parsed = parseJsonSafe(response);
   if (!parsed || typeof parsed !== "object") {
     throw new Error("AI did not return a valid action JSON");
@@ -1871,7 +1872,7 @@ export async function detectWorkflows({ url, maxSteps = DEFAULT_MAX_STEPS, goal 
   const steps = [];
 
   try {
-    browser = await chromium.launch({ headless: true });
+    browser = await launchBrowser({ headless: true });
     const context = await browser.newContext({
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     });
@@ -1987,7 +1988,7 @@ RESPOND WITH ONLY THIS JSON:
 }`;
 
   try {
-    const response = await callGroq(prompt, null);
+    const response = await callGemini(prompt, null);
     const analysis = parseJsonSafe(response);
     
     if (analysis && analysis.status) {
@@ -2032,7 +2033,7 @@ export async function executeWorkflow({ url, pageUrl, steps = [] }) {
   console.log(`[FlowAI] Starting workflow execution with ${steps.length} steps (${actionableSteps.length} actionable)`);
 
   try {
-    browser = await chromium.launch({ headless: true });
+    browser = await launchBrowser({ headless: true });
     const context = await browser.newContext({
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     });

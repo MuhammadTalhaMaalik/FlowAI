@@ -1,10 +1,10 @@
-import { useState } from "react";
-import { Search, Filter, ArrowUpDown } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Bug, Search, RefreshCw, ExternalLink, CheckCircle2, MinusCircle } from "lucide-react";
 import { DashboardLayout } from "@/components/DashboardLayout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import { Card } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Select,
   SelectContent,
@@ -21,294 +21,291 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
-interface Bug {
-  id: string;
+const API_BASE = (import.meta.env.VITE_API_BASE || "/api").replace(/\/$/, "");
+
+type Severity = "critical" | "high" | "medium" | "low";
+type BugStatus = "open" | "resolved" | "ignored";
+
+type BugRow = {
+  id: number;
+  site_id: number;
+  signature: string;
+  kind: string;
   title: string;
-  severity: "critical" | "high" | "medium" | "low";
-  frequency: number;
-  impact: number;
-  status: "open" | "in-progress" | "resolved";
-  assignedTo: string;
-}
+  url: string | null;
+  severity: Severity;
+  severity_weight: number;
+  impact_weight: number;
+  occurrences: number;
+  priority_score: number;
+  status: BugStatus;
+  first_seen_run_id: number | null;
+  last_seen_run_id: number | null;
+  detail: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+  sites?: { base_url: string; name: string | null };
+};
 
-const mockBugs: Bug[] = [
-  {
-    id: "BUG-001",
-    title: "Login form validation fails on special characters",
-    severity: "critical",
-    frequency: 45,
-    impact: 95,
-    status: "open",
-    assignedTo: "John Doe",
-  },
-  {
-    id: "BUG-002",
-    title: "Dashboard charts not loading on Safari",
-    severity: "high",
-    frequency: 32,
-    impact: 78,
-    status: "in-progress",
-    assignedTo: "Jane Smith",
-  },
-  {
-    id: "BUG-003",
-    title: "Export button disabled after timeout",
-    severity: "medium",
-    frequency: 18,
-    impact: 45,
-    status: "open",
-    assignedTo: "Mike Johnson",
-  },
-  {
-    id: "BUG-004",
-    title: "Tooltip positioning incorrect on mobile",
-    severity: "low",
-    frequency: 12,
-    impact: 22,
-    status: "resolved",
-    assignedTo: "Sarah Lee",
-  },
-  {
-    id: "BUG-005",
-    title: "Search results pagination broken",
-    severity: "high",
-    frequency: 28,
-    impact: 82,
-    status: "open",
-    assignedTo: "John Doe",
-  },
-];
+const SEVERITY_STYLE: Record<Severity, string> = {
+  critical: "bg-destructive text-destructive-foreground",
+  high: "bg-destructive/15 text-destructive border-destructive/30",
+  medium: "bg-warning/15 text-warning border-warning/30",
+  low: "bg-muted text-muted-foreground",
+};
 
-const BugPrioritization = () => {
-  const [bugs] = useState(mockBugs);
-  const [sortBy, setSortBy] = useState<string | null>(null);
-  const [hoveredBug, setHoveredBug] = useState<string | null>(null);
+const KIND_LABEL: Record<string, string> = {
+  form: "Form",
+  workflow: "Workflow",
+  button: "Button",
+  link: "Link",
+  perf: "Performance",
+  responsive: "Responsive",
+};
 
-  const severityConfig = {
-    critical: { color: "bg-destructive text-destructive-foreground", chartColor: "#EF4444" },
-    high: { color: "bg-warning text-warning-foreground", chartColor: "#F59E0B" },
-    medium: { color: "bg-info text-info-foreground", chartColor: "#F59E0B" },
-    low: { color: "bg-success text-success-foreground", chartColor: "#22C55E" },
+export default function BugPrioritization() {
+  const [bugs, setBugs] = useState<BugRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<string>("open");
+  const [severityFilter, setSeverityFilter] = useState<string>("all");
+  const [kindFilter, setKindFilter] = useState<string>("all");
+  const [search, setSearch] = useState("");
+
+  const fetchBugs = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const params = new URLSearchParams();
+      if (statusFilter) params.set("status", statusFilter);
+      if (severityFilter !== "all") params.set("severity", severityFilter);
+      if (kindFilter !== "all") params.set("kind", kindFilter);
+      const resp = await fetch(`${API_BASE}/bugs?${params.toString()}`);
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error || "Failed to load bugs");
+      setBugs(data.bugs || []);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const statusConfig = {
-    open: "bg-destructive/10 text-destructive",
-    "in-progress": "bg-warning/10 text-warning",
-    resolved: "bg-success/10 text-success",
-  };
+  useEffect(() => {
+    fetchBugs();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [statusFilter, severityFilter, kindFilter]);
 
-  const totalBugs = bugs.length;
-  const criticalBugs = bugs.filter((b) => b.severity === "critical").length;
-  const highBugs = bugs.filter((b) => b.severity === "high").length;
-  const avgFixTime = "2.3 days";
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return bugs;
+    return bugs.filter(
+      (b) =>
+        b.title.toLowerCase().includes(q) ||
+        b.url?.toLowerCase().includes(q) ||
+        b.sites?.base_url.toLowerCase().includes(q)
+    );
+  }, [bugs, search]);
+
+  const stats = useMemo(() => {
+    const c = { critical: 0, high: 0, medium: 0, low: 0 };
+    for (const b of filtered) c[b.severity]++;
+    return c;
+  }, [filtered]);
+
+  const actOn = async (id: number, action: "resolve" | "ignore") => {
+    try {
+      const resp = await fetch(`${API_BASE}/bugs/${id}/${action}`, { method: "POST" });
+      if (!resp.ok) throw new Error("Action failed");
+      await fetchBugs();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
 
   return (
     <DashboardLayout>
-      <div className="min-h-screen bg-background">
-        <div className="p-6 space-y-6">
-          <div className="flex items-center justify-between">
-            <h1 className="text-3xl font-bold">Bug Prioritization</h1>
+      <div className="p-8 space-y-6 animate-fade-in">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h1 className="text-3xl font-bold mb-2 flex items-center gap-3">
+              <Bug className="h-8 w-8 text-primary" />
+              Bug Prioritization
+            </h1>
+            <p className="text-muted-foreground">
+              Failures from your tracked runs, ranked by severity × business impact × frequency.
+            </p>
           </div>
+          <Button variant="outline" onClick={fetchBugs}>
+            <RefreshCw className="h-4 w-4" /> Refresh
+          </Button>
+        </div>
 
-          {/* Stats Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <Card className="p-6 animate-fade-in">
-              <p className="text-sm text-muted-foreground mb-1">Total Bugs</p>
-              <p className="text-3xl font-bold">{totalBugs}</p>
+        {/* Severity counters */}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {(["critical", "high", "medium", "low"] as Severity[]).map((s) => (
+            <Card key={s} className="shadow-elegant border-border">
+              <CardContent className="pt-6">
+                <div
+                  className={`text-3xl font-bold ${
+                    s === "critical"
+                      ? "text-destructive"
+                      : s === "high"
+                      ? "text-destructive/80"
+                      : s === "medium"
+                      ? "text-warning"
+                      : "text-muted-foreground"
+                  }`}
+                >
+                  {stats[s]}
+                </div>
+                <div className="text-sm text-muted-foreground capitalize">{s}</div>
+              </CardContent>
             </Card>
-            <Card className="p-6 animate-fade-in" style={{ animationDelay: "100ms" }}>
-              <p className="text-sm text-muted-foreground mb-1">Critical</p>
-              <p className="text-3xl font-bold text-destructive">{criticalBugs}</p>
-            </Card>
-            <Card className="p-6 animate-fade-in" style={{ animationDelay: "200ms" }}>
-              <p className="text-sm text-muted-foreground mb-1">High Priority</p>
-              <p className="text-3xl font-bold text-warning">{highBugs}</p>
-            </Card>
-            <Card className="p-6 animate-fade-in" style={{ animationDelay: "300ms" }}>
-              <p className="text-sm text-muted-foreground mb-1">Avg Fix Time</p>
-              <p className="text-3xl font-bold">{avgFixTime}</p>
-            </Card>
-          </div>
+          ))}
+        </div>
 
-          {/* Filters */}
-          <div className="flex flex-col md:flex-row gap-3">
-            <div className="relative flex-1">
+        {/* Filters */}
+        <Card className="shadow-elegant border-border">
+          <CardContent className="pt-6 flex flex-wrap items-center gap-3">
+            <div className="relative flex-1 min-w-[200px]">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-              <Input placeholder="Search bugs..." className="pl-9" />
+              <Input
+                placeholder="Search title, URL, site..."
+                className="pl-9"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
             </div>
-            <Select defaultValue="all">
-              <SelectTrigger className="w-full md:w-48">
-                <SelectValue placeholder="Severity" />
-              </SelectTrigger>
+            <Select value={statusFilter} onValueChange={setStatusFilter}>
+              <SelectTrigger className="w-[140px]"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">All Severity</SelectItem>
+                <SelectItem value="open">Open</SelectItem>
+                <SelectItem value="resolved">Resolved</SelectItem>
+                <SelectItem value="ignored">Ignored</SelectItem>
+                <SelectItem value="all">All statuses</SelectItem>
+              </SelectContent>
+            </Select>
+            <Select value={severityFilter} onValueChange={setSeverityFilter}>
+              <SelectTrigger className="w-[160px]"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All severities</SelectItem>
                 <SelectItem value="critical">Critical</SelectItem>
                 <SelectItem value="high">High</SelectItem>
                 <SelectItem value="medium">Medium</SelectItem>
                 <SelectItem value="low">Low</SelectItem>
               </SelectContent>
             </Select>
-            <Select defaultValue="all">
-              <SelectTrigger className="w-full md:w-48">
-                <SelectValue placeholder="Status" />
-              </SelectTrigger>
+            <Select value={kindFilter} onValueChange={setKindFilter}>
+              <SelectTrigger className="w-[150px]"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">All Status</SelectItem>
-                <SelectItem value="open">Open</SelectItem>
-                <SelectItem value="in-progress">In Progress</SelectItem>
-                <SelectItem value="resolved">Resolved</SelectItem>
+                <SelectItem value="all">All kinds</SelectItem>
+                <SelectItem value="form">Forms</SelectItem>
+                <SelectItem value="workflow">Workflows</SelectItem>
+                <SelectItem value="button">Buttons</SelectItem>
+                <SelectItem value="link">Links</SelectItem>
+                <SelectItem value="perf">Performance</SelectItem>
+                <SelectItem value="responsive">Responsive</SelectItem>
               </SelectContent>
             </Select>
-          </div>
+          </CardContent>
+        </Card>
 
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Bug Table */}
-            <Card className="lg:col-span-2 p-6">
-              <h2 className="text-xl font-semibold mb-4">Bug List</h2>
-              <div className="overflow-x-auto">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>
-                        <Button variant="ghost" size="sm" className="h-8 px-2">
-                          ID
-                          <ArrowUpDown className="ml-2 h-4 w-4" />
-                        </Button>
-                      </TableHead>
-                      <TableHead>Title</TableHead>
-                      <TableHead>
-                        <Button variant="ghost" size="sm" className="h-8 px-2">
-                          Severity
-                          <ArrowUpDown className="ml-2 h-4 w-4" />
-                        </Button>
-                      </TableHead>
-                      <TableHead>
-                        <Button variant="ghost" size="sm" className="h-8 px-2">
-                          Frequency
-                          <ArrowUpDown className="ml-2 h-4 w-4" />
-                        </Button>
-                      </TableHead>
-                      <TableHead>
-                        <Button variant="ghost" size="sm" className="h-8 px-2">
-                          Impact
-                          <ArrowUpDown className="ml-2 h-4 w-4" />
-                        </Button>
-                      </TableHead>
-                      <TableHead>Status</TableHead>
-                      <TableHead>Assigned To</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {bugs.map((bug, index) => (
-                      <TableRow
-                        key={bug.id}
-                        className="animate-fade-in cursor-pointer"
-                        style={{ animationDelay: `${index * 50}ms` }}
-                        onMouseEnter={() => setHoveredBug(bug.id)}
-                        onMouseLeave={() => setHoveredBug(null)}
-                      >
-                        <TableCell className="font-mono text-sm">{bug.id}</TableCell>
-                        <TableCell className="font-medium max-w-xs truncate">
-                          {bug.title}
-                        </TableCell>
-                        <TableCell>
-                          <Badge className={severityConfig[bug.severity].color}>
-                            {bug.severity}
-                          </Badge>
-                        </TableCell>
-                        <TableCell>{bug.frequency}</TableCell>
-                        <TableCell>
-                          <div className="flex items-center gap-2">
-                            <div className="w-16 h-2 bg-muted rounded-full overflow-hidden">
-                              <div
-                                className="h-full bg-gradient-to-r from-success via-warning to-destructive"
-                                style={{ width: `${bug.impact}%` }}
-                              />
-                            </div>
-                            <span className="text-sm">{bug.impact}</span>
+        {error && (
+          <div className="text-sm text-destructive bg-destructive/10 p-3 rounded-lg">{error}</div>
+        )}
+
+        {/* Table */}
+        <Card className="shadow-elegant border-border">
+          <CardHeader>
+            <CardTitle className="text-base">
+              {loading ? "Loading…" : `${filtered.length} bug${filtered.length === 1 ? "" : "s"}`}
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-[110px]">Severity</TableHead>
+                  <TableHead className="w-[100px]">Kind</TableHead>
+                  <TableHead>Title</TableHead>
+                  <TableHead className="w-[80px] text-right">Score</TableHead>
+                  <TableHead className="w-[80px] text-right">Seen</TableHead>
+                  <TableHead className="w-[180px] text-right">Actions</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {filtered.length === 0 && !loading && (
+                  <TableRow>
+                    <TableCell colSpan={6} className="text-center text-muted-foreground py-8">
+                      No bugs match your filters. Run a tracked test to populate this.
+                    </TableCell>
+                  </TableRow>
+                )}
+                {filtered.map((b) => (
+                  <TableRow key={b.id}>
+                    <TableCell>
+                      <Badge className={`capitalize ${SEVERITY_STYLE[b.severity]}`}>
+                        {b.severity}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant="outline">{KIND_LABEL[b.kind] || b.kind}</Badge>
+                    </TableCell>
+                    <TableCell>
+                      <div className="space-y-1 min-w-0">
+                        <div className="font-medium truncate">{b.title}</div>
+                        {b.url && (
+                          <a
+                            href={b.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-xs text-muted-foreground hover:underline inline-flex items-center gap-1 truncate max-w-[420px]"
+                          >
+                            {b.url} <ExternalLink className="h-3 w-3 shrink-0" />
+                          </a>
+                        )}
+                        {typeof b.detail?.reason === "string" && (
+                          <div className="text-xs text-muted-foreground italic truncate max-w-[420px]">
+                            {String(b.detail.reason)}
                           </div>
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant="outline" className={statusConfig[bug.status]}>
-                            {bug.status}
-                          </Badge>
-                        </TableCell>
-                        <TableCell className="text-sm">{bug.assignedTo}</TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </div>
-            </Card>
-
-            {/* Impact Bubble Chart */}
-            <Card className="p-6 hidden lg:block">
-              <h2 className="text-xl font-semibold mb-4">Impact Visualization</h2>
-              <div className="relative h-96 bg-surface/50 rounded-lg border">
-                {bugs.map((bug, index) => {
-                  const size = Math.max(30, bug.impact * 0.8);
-                  const x = (bug.frequency / 50) * 80 + 10;
-                  const y = 90 - (bug.impact / 100) * 80;
-                  return (
-                    <div
-                      key={bug.id}
-                      className="absolute rounded-full transition-all duration-300 cursor-pointer group animate-pulse-subtle"
-                      style={{
-                        width: `${size}px`,
-                        height: `${size}px`,
-                        left: `${x}%`,
-                        top: `${y}%`,
-                        backgroundColor: severityConfig[bug.severity].chartColor,
-                        opacity: hoveredBug === bug.id ? 1 : 0.7,
-                        transform:
-                          hoveredBug === bug.id
-                            ? "scale(1.1) translateY(-2px)"
-                            : `translateY(${Math.sin(index) * 2}px)`,
-                        animationDelay: `${index * 200}ms`,
-                      }}
-                      onMouseEnter={() => setHoveredBug(bug.id)}
-                      onMouseLeave={() => setHoveredBug(null)}
-                    >
-                      <div className="absolute -top-8 left-1/2 -translate-x-1/2 opacity-0 group-hover:opacity-100 transition-opacity bg-popover text-popover-foreground text-xs px-2 py-1 rounded shadow-lg whitespace-nowrap z-10">
-                        {bug.id}: {bug.title.substring(0, 30)}...
+                        )}
                       </div>
-                    </div>
-                  );
-                })}
-                {/* Axis Labels */}
-                <div className="absolute bottom-2 left-1/2 -translate-x-1/2 text-xs text-muted-foreground">
-                  Frequency →
-                </div>
-                <div className="absolute top-1/2 left-2 -translate-y-1/2 -rotate-90 text-xs text-muted-foreground">
-                  Impact →
-                </div>
-              </div>
-            </Card>
-          </div>
-
-          {/* Mobile Bubble Chart */}
-          <Card className="p-6 lg:hidden">
-            <h2 className="text-xl font-semibold mb-4">Impact Visualization</h2>
-            <div className="flex gap-2 overflow-x-auto pb-4">
-              {bugs.map((bug) => (
-                <div
-                  key={bug.id}
-                  className="flex-shrink-0 rounded-full flex items-center justify-center text-white font-bold text-xs"
-                  style={{
-                    width: `${Math.max(50, bug.impact * 0.6)}px`,
-                    height: `${Math.max(50, bug.impact * 0.6)}px`,
-                    backgroundColor: severityConfig[bug.severity].chartColor,
-                  }}
-                >
-                  {bug.id}
-                </div>
-              ))}
-            </div>
-          </Card>
-        </div>
+                    </TableCell>
+                    <TableCell className="text-right font-mono">{b.priority_score}</TableCell>
+                    <TableCell className="text-right">{b.occurrences}×</TableCell>
+                    <TableCell className="text-right space-x-1">
+                      {b.status === "open" && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => actOn(b.id, "resolve")}
+                          >
+                            <CheckCircle2 className="h-4 w-4" />
+                            Resolve
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => actOn(b.id, "ignore")}
+                          >
+                            <MinusCircle className="h-4 w-4" />
+                            Ignore
+                          </Button>
+                        </>
+                      )}
+                      {b.status !== "open" && (
+                        <Badge variant="outline" className="capitalize">{b.status}</Badge>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
       </div>
     </DashboardLayout>
   );
-};
-
-export default BugPrioritization;
+}

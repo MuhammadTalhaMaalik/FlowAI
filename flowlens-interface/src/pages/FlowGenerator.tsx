@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useSearchParams, Link } from "react-router-dom";
 import {
   PlayCircle,
   Loader2,
@@ -282,9 +283,14 @@ function formatMs(ms: number): string {
 }
 
 export default function FlowGenerator() {
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [url, setUrl] = useState("");
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [trackedRunLoading, setTrackedRunLoading] = useState(false);
+  const [loadedRunId, setLoadedRunId] = useState<number | null>(null);
+  const [loadedRunLoading, setLoadedRunLoading] = useState(false);
   const [crawlResult, setCrawlResult] = useState<CrawlResult | null>(null);
   const [formDetection, setFormDetection] = useState<FormDetectionResult | null>(null);
   const [pipelineStep, setPipelineStep] = useState<string | null>(null);
@@ -329,6 +335,16 @@ export default function FlowGenerator() {
   const [workflowRunLoading, setWorkflowRunLoading] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+
+  // If ?runId=N is in the URL, load that tracked run's data into the Testing Center
+  useEffect(() => {
+    const runIdParam = searchParams.get("runId");
+    if (!runIdParam) return;
+    const id = Number(runIdParam);
+    if (!Number.isFinite(id) || id === loadedRunId) return;
+    loadTrackedRun(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
 
   // Load previous crawl + detection from storage
   useEffect(() => {
@@ -440,6 +456,65 @@ export default function FlowGenerator() {
     } finally {
       setIntelLoading(false);
       abortRef.current = null;
+    }
+  };
+
+  const handleTrackedRun = async () => {
+    const submittedUrl = url.trim();
+    if (!submittedUrl) return;
+    console.log("[FlowAI UI] Tracked run starting for:", submittedUrl);
+    setTrackedRunLoading(true);
+    setError(null);
+    try {
+      const resp = await fetch(`${API_BASE}/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: submittedUrl, maxPages: 30, trigger: "manual" }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || data?.error) {
+        throw new Error(data?.error || `Tracked run failed (${resp.status})`);
+      }
+      // Stay on this page; load the run's data into the Testing Center
+      setSearchParams({ runId: String(data.runId) });
+    } catch (e) {
+      const err = e as Error;
+      setError(err?.message || "Tracked run failed");
+    } finally {
+      setTrackedRunLoading(false);
+    }
+  };
+
+  const loadTrackedRun = async (runId: number) => {
+    setLoadedRunLoading(true);
+    setError(null);
+    try {
+      const resp = await fetch(`${API_BASE}/runs/${runId}/center-data`);
+      const data = await resp.json();
+      if (!resp.ok || data?.error) {
+        throw new Error(data?.error || `Failed to load run ${runId}`);
+      }
+      setLoadedRunId(runId);
+      if (data.url) setUrl(data.url);
+      if (data.crawlResult) setCrawlResult(data.crawlResult);
+      if (data.formDetection) setFormDetection(data.formDetection);
+      if (Array.isArray(data.formTestResults)) {
+        const m = new Map<string, FormTestResult>();
+        for (const r of data.formTestResults) m.set(r.url, r);
+        setFormTestResults(m);
+      }
+      if (data.linkResults) setLinkResults(data.linkResults);
+      if (data.perfResults) setPerfResults(data.perfResults);
+      if (data.respResults) setRespResults(data.respResults);
+      // Preselect the URLs that were actually tested so the existing per-page UI doesn't look empty
+      if (data.crawlResult?.results) {
+        setSelectedUrls(new Set(data.crawlResult.results.slice(0, 5).map((p: { url: string }) => p.url)));
+      }
+    } catch (e) {
+      const err = e as Error;
+      setError(err?.message || "Failed to load tracked run");
+    } finally {
+      setLoadedRunLoading(false);
     }
   };
 
@@ -986,7 +1061,74 @@ export default function FlowGenerator() {
                   Stop
                 </Button>
               )}
+              <Button
+                onClick={handleTrackedRun}
+                disabled={trackedRunLoading || intelLoading || !url}
+                className="bg-gradient-brand text-white min-w-[180px]"
+                size="lg"
+                title="Crawl, test forms, save to history, and diff against previous run"
+              >
+                {trackedRunLoading ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Running...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-4 w-4" />
+                    Run & Track
+                  </>
+                )}
+              </Button>
             </div>
+            {trackedRunLoading && (
+              <div className="space-y-1">
+                <p className="text-sm font-medium">
+                  Running tracked test on: <span className="font-mono text-primary">{url}</span>
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Crawls, tests every form, saves results to history, and computes diffs vs. the previous run. May take a minute or two.
+                </p>
+              </div>
+            )}
+
+            {loadedRunLoading && (
+              <p className="text-sm text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin inline-block mr-2" />
+                Loading tracked run #{searchParams.get("runId")} into the Testing Center…
+              </p>
+            )}
+
+            {loadedRunId && !loadedRunLoading && (
+              <div className="flex items-start gap-3 p-3 rounded-lg bg-primary/5 border border-primary/20 text-sm">
+                <Sparkles className="h-4 w-4 text-primary shrink-0 mt-0.5" />
+                <div className="flex-1">
+                  Showing data from tracked run <span className="font-mono font-semibold">#{loadedRunId}</span>.
+                  <Link
+                    to={`/healing?runId=${loadedRunId}`}
+                    className="ml-2 text-primary hover:underline"
+                  >
+                    View changes & self-healing →
+                  </Link>
+                  <Link
+                    to={`/bugs`}
+                    className="ml-3 text-primary hover:underline"
+                  >
+                    View bugs →
+                  </Link>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setLoadedRunId(null);
+                    setSearchParams({});
+                  }}
+                >
+                  Clear
+                </Button>
+              </div>
+            )}
 
             {intelLoading && (
               <div className="space-y-2 animate-fade-in">

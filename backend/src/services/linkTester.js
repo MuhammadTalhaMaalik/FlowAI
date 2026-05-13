@@ -3,6 +3,7 @@
  */
 
 import { chromium } from "playwright";
+import { launchBrowser } from "../browser.js";
 
 /**
  * Test a single URL and return its status
@@ -193,11 +194,7 @@ export async function extractLinksFromPage(url) {
   let browser = null;
   
   try {
-    try {
-      browser = await chromium.launch({ headless: true, channel: "msedge" });
-    } catch {
-      browser = await chromium.launch({ headless: true });
-    }
+    browser = await launchBrowser({ headless: true });
     
     const page = await browser.newPage();
     await page.goto(url, { waitUntil: "networkidle", timeout: 30000 });

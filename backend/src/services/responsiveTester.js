@@ -4,6 +4,7 @@
  */
 
 import { chromium } from "playwright";
+import { launchBrowser } from "../browser.js";
 import path from "path";
 import fs from "fs";
 
@@ -225,11 +226,7 @@ export async function testResponsive(urls, options = {}) {
 
   try {
     // Launch browser
-    try {
-      browser = await chromium.launch({ headless: true, channel: "msedge" });
-    } catch {
-      browser = await chromium.launch({ headless: true });
-    }
+    browser = await launchBrowser({ headless: true });
 
     const context = await browser.newContext();
     const page = await context.newPage();
