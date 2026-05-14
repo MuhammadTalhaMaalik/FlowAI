@@ -82,8 +82,9 @@ export function DashboardLayout({ children }: DashboardLayoutProps) {
         </div>
       </aside>
 
-      {/* Main Content */}
-      <div className="flex-1 flex flex-col">
+      {/* Main Content — min-w-0 lets flex shrink the column to fit the viewport
+          instead of expanding to fit content (root cause of whole-page horizontal scroll). */}
+      <div className="flex-1 flex flex-col min-w-0">
         {/* Top Navigation */}
         <header className="h-16 border-b border-border bg-surface px-6 flex items-center justify-between sticky top-0 z-40 backdrop-blur-sm bg-surface/95">
           <div className="flex items-center gap-4 flex-1 max-w-2xl">
@@ -146,7 +147,7 @@ export function DashboardLayout({ children }: DashboardLayoutProps) {
         </header>
 
         {/* Page Content */}
-        <main className="flex-1 overflow-auto">
+        <main className="flex-1 overflow-x-hidden overflow-y-auto">
           {children}
         </main>
       </div>
