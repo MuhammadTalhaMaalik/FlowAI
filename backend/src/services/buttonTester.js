@@ -1,4 +1,4 @@
-import { launchBrowser } from "../browser.js";
+import { launchBrowser, attachDialogHandler } from "../browser.js";
 import { dismissBlockingOverlays } from "./formTester.js";
 
 /**
@@ -144,6 +144,7 @@ async function testButtonsOnPage(browser, url) {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     });
     page = await context.newPage();
+    attachDialogHandler(page, "Button");
     page.setDefaultTimeout(20000);
 
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });

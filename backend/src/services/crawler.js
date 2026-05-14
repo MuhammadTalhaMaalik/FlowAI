@@ -99,8 +99,11 @@ const SKIP_PATH_PATTERNS = [
   /\/downloads?\/(?!$).+/i,                 // Individual downloads
   /\/files?\/(?!$).+/i,                     // File paths
   
-  // User/account (requires auth)
-  /\/(dashboard|account|profile|settings|admin|login|logout|signup|register|signin|signout)/i,
+  // Auth-gated pages (require login to view): skip these.
+  // Auth GATEWAYS (/login, /signup, /register, /signin) are NOT skipped because
+  // they're public pages we want to test (login flow, signup flow).
+  /\/(dashboard|profile|settings|admin|logout|signout)(\/|$)/i,
+  /\/my[-_]?account/i,
 ];
 
 

@@ -21,6 +21,16 @@ import {
   renderRunReportPdf,
   renderRunReportCsv,
 } from "./services/reportBuilder.js";
+import { generateCustomWorkflow } from "./services/customWorkflowGenerator.js";
+import { executeTemplate } from "./services/templateExecutor.js";
+import { getSiteProfile } from "./services/siteProfiler.js";
+import { discoverAllWorkflows } from "./services/workflowDiscovery.js";
+import {
+  loadSiteCredentials,
+  saveSiteCredentials,
+  applyCredentialsToSteps,
+  extractCredsFromSteps,
+} from "./services/credentialHelper.js";
 
 const app = express();
 app.use(cors());
@@ -471,6 +481,328 @@ app.post("/api/bugs/:id/ignore", async (req, res) => {
 
 /* ---------------------------- Reports ---------------------------- */
 
+/* ---------------------------- Site Credentials ---------------------------- */
+
+// User-supplied credentials for a site (email / password / name).
+// Used by auth templates so users can demo on sites they have real accounts on.
+app.get("/api/sites/:id/credentials", async (req, res) => {
+  try {
+    const { data, error } = await getDb()
+      .from("sites")
+      .select("credentials")
+      .eq("id", req.params.id)
+      .single();
+    if (error) throw error;
+    res.json(data?.credentials || {});
+  } catch (err) {
+    res.status(500).json({ error: err?.message });
+  }
+});
+
+app.patch("/api/sites/:id/credentials", async (req, res) => {
+  const { email, password, name } = req.body || {};
+  try {
+    const update = {};
+    if (typeof email === "string") update.email = email;
+    if (typeof password === "string") update.password = password;
+    if (typeof name === "string") update.name = name;
+    const { data, error } = await getDb()
+      .from("sites")
+      .update({ credentials: update })
+      .eq("id", req.params.id)
+      .select("credentials")
+      .single();
+    if (error) throw error;
+    res.json(data?.credentials || {});
+  } catch (err) {
+    res.status(500).json({ error: err?.message });
+  }
+});
+
+/* ---------------------------- Workflow Discovery & Execution ---------------------------- */
+
+// One call returns the unified list of testable workflows for a site:
+// templated (with steps) + AI-discovered (steps generated lazily on Run).
+app.get("/api/sites/:id/workflows/discover", async (req, res) => {
+  try {
+    const db = getDb();
+    const { data: site, error: e1 } = await db
+      .from("sites")
+      .select("*")
+      .eq("id", req.params.id)
+      .single();
+    if (e1) throw e1;
+
+    const workflows = await discoverAllWorkflows(Number(req.params.id), site.base_url);
+    res.json({ siteId: Number(req.params.id), workflows });
+  } catch (err) {
+    console.error("[API] discover failed:", err?.message);
+    res.status(500).json({ error: err?.message });
+  }
+});
+
+// Execute a discovered workflow. Accepts the workflow object as the request body
+// (no DB record needed for AI-discovered ones — they're transient until run).
+//   - If body.steps is provided → executes directly
+//   - Otherwise generates via customWorkflowGenerator using body.goal + body.startUrl
+app.post("/api/sites/:id/workflows/run-discovered", async (req, res) => {
+  const { type, name, startUrl, steps, goal } = req.body || {};
+  if (!startUrl || !name) {
+    return res.status(400).json({ error: "name and startUrl are required" });
+  }
+  try {
+    const siteId = Number(req.params.id);
+    const db = getDb();
+    const { data: site, error: e1 } = await db
+      .from("sites")
+      .select("*")
+      .eq("id", siteId)
+      .single();
+    if (e1) throw e1;
+
+    let finalSteps = Array.isArray(steps) && steps.length > 0 ? steps : null;
+    let generated = false;
+
+    if (!finalSteps) {
+      console.log(`[API] generating steps for AI workflow "${name}" via Gemini...`);
+      try {
+        const gen = await generateCustomWorkflow({
+          siteId,
+          goal: goal || `${name} workflow`,
+          startUrl,
+        });
+        finalSteps = gen.steps;
+        generated = true;
+      } catch (genErr) {
+        const msg = genErr?.message || "";
+        if (msg.includes("429") || msg.toLowerCase().includes("quota")) {
+          return res.status(429).json({
+            error:
+              "Gemini free-tier quota hit (20 requests/day). Wait a few minutes or come back tomorrow — templated workflows still work fine.",
+          });
+        }
+        throw genErr;
+      }
+    }
+
+    const profile = await getSiteProfile(siteId);
+
+    // Apply user-stored credentials (if any) so auth-related fills use real creds
+    const creds = await loadSiteCredentials(siteId);
+    finalSteps = applyCredentialsToSteps(finalSteps, creds);
+
+    // Defensive: if the AI-generated step list doesn't begin with a navigate,
+    // inject one to the workflow's startUrl. Without this, fill/click steps
+    // run against about:blank and fail. The customWorkflowGenerator's prompt
+    // asks for navigate first, but the model doesn't always comply.
+    if (finalSteps.length > 0 && finalSteps[0].type !== "navigate" && startUrl) {
+      try {
+        const startPath = new URL(startUrl).pathname + new URL(startUrl).search;
+        finalSteps = [
+          {
+            id: "auto-navigate",
+            type: "navigate",
+            description: `Open ${startUrl}`,
+            to: { urlPath: startPath || "/" },
+          },
+          ...finalSteps,
+        ];
+        console.log(`[API] Auto-prepended navigate step to ${startUrl}`);
+      } catch {}
+    }
+
+    // Defensive: if the workflow has fill steps followed directly by an
+    // assert/wait (no submit between), inject an Enter keypress on the LAST
+    // filled input. Pressing Enter on a form input natively submits THAT form
+    // — much more reliable than guessing which button is the submit.
+    {
+      const repaired = [];
+      for (let i = 0; i < finalSteps.length; i++) {
+        const s = finalSteps[i];
+        repaired.push(s);
+        const next = finalSteps[i + 1];
+        const isFill = s.type === "fill" || s.type === "fillStrategy";
+        const nextIsAssertOrWait = next && (next.type === "assert" || next.type === "wait");
+        const noClickAhead = !finalSteps
+          .slice(i + 1)
+          .some((later) => later.type === "click" || later.type === "keypress" || later.type === "keypressStrategy");
+        if (isFill && nextIsAssertOrWait && noClickAhead && s.selector) {
+          repaired.push({
+            id: `auto-submit-${i}`,
+            type: "keypress",
+            description: "Auto-injected Enter to submit form (no explicit submit step in workflow)",
+            selector: s.selector,
+            key: "Enter",
+            waitAfter: 2500,
+          });
+          console.log(`[API] Auto-injected Enter keypress on ${s.selector} (no submit in workflow)`);
+          break; // only do this once
+        }
+      }
+      finalSteps = repaired;
+    }
+
+    const fakeTemplate = {
+      id: `discovered-${type || "workflow"}`,
+      name,
+      platform: "discovered",
+      goal: type || "workflow",
+      steps: finalSteps,
+    };
+
+    const exec = await executeTemplate(fakeTemplate, profile, site.base_url);
+
+    // If this was a signup workflow and it passed, save the creds we used so
+    // a later login workflow has matching credentials. Skip if user already
+    // provided real ones (don't overwrite).
+    if (exec.status === "pass" && /signup|register/i.test(type || "") && !creds.email) {
+      const extracted = extractCredsFromSteps(finalSteps);
+      if (extracted.email && extracted.password) {
+        await saveSiteCredentials(siteId, extracted);
+        console.log(`[API] Saved test credentials from signup → reusable for login`);
+      }
+    }
+
+    res.json({
+      execution: exec,
+      generatedSteps: generated ? finalSteps : null,
+    });
+  } catch (err) {
+    console.error("[API] run-discovered failed:", err?.message);
+    res.status(500).json({ error: err?.message });
+  }
+});
+
+/* ---------------------------- Custom Workflows ---------------------------- */
+
+// List custom workflows for a site
+app.get("/api/sites/:id/workflows", async (req, res) => {
+  try {
+    const { data, error } = await getDb()
+      .from("custom_workflows")
+      .select("*")
+      .eq("site_id", req.params.id)
+      .order("created_at", { ascending: false });
+    if (error) throw error;
+    res.json({ workflows: data });
+  } catch (err) {
+    res.status(500).json({ error: err?.message });
+  }
+});
+
+// Generate steps via AI (preview before saving)
+app.post("/api/sites/:id/workflows/generate", async (req, res) => {
+  const { goal, startUrl } = req.body || {};
+  if (!goal || !startUrl) return res.status(400).json({ error: "goal and startUrl required" });
+  try {
+    const result = await generateCustomWorkflow({
+      siteId: Number(req.params.id),
+      goal,
+      startUrl,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err?.message });
+  }
+});
+
+// Create a new custom workflow (typically called after preview)
+app.post("/api/sites/:id/workflows", async (req, res) => {
+  const { name, goal, startUrl, steps } = req.body || {};
+  if (!name || !goal || !Array.isArray(steps) || steps.length === 0) {
+    return res.status(400).json({ error: "name, goal, and steps[] required" });
+  }
+  try {
+    const { data, error } = await getDb()
+      .from("custom_workflows")
+      .insert({
+        site_id: Number(req.params.id),
+        name,
+        goal,
+        start_url: startUrl || null,
+        steps,
+      })
+      .select()
+      .single();
+    if (error) throw error;
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err?.message });
+  }
+});
+
+// Update steps (after manual edit)
+app.patch("/api/workflows/:id", async (req, res) => {
+  const allowed = ["name", "goal", "start_url", "steps"];
+  const update = {};
+  for (const k of allowed) if (k in (req.body || {})) update[k] = req.body[k];
+  update.updated_at = new Date().toISOString();
+  try {
+    const { data, error } = await getDb()
+      .from("custom_workflows")
+      .update(update)
+      .eq("id", req.params.id)
+      .select()
+      .single();
+    if (error) throw error;
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err?.message });
+  }
+});
+
+app.delete("/api/workflows/:id", async (req, res) => {
+  try {
+    const { error } = await getDb()
+      .from("custom_workflows")
+      .delete()
+      .eq("id", req.params.id);
+    if (error) throw error;
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err?.message });
+  }
+});
+
+// Execute a saved custom workflow (uses the same templateExecutor as templates)
+app.post("/api/workflows/:id/execute", async (req, res) => {
+  try {
+    const db = getDb();
+    const { data: wf, error: wfErr } = await db
+      .from("custom_workflows")
+      .select("*, sites(*)")
+      .eq("id", req.params.id)
+      .single();
+    if (wfErr) throw wfErr;
+    if (!wf) return res.status(404).json({ error: "workflow not found" });
+
+    const profile = await getSiteProfile(wf.site_id);
+
+    const fakeTemplate = {
+      id: `custom-${wf.id}`,
+      name: wf.name,
+      platform: "custom",
+      goal: wf.goal,
+      steps: wf.steps,
+    };
+
+    const exec = await executeTemplate(fakeTemplate, profile, wf.sites.base_url);
+
+    // Update last-execution metadata on the workflow
+    await db
+      .from("custom_workflows")
+      .update({
+        last_status: exec.status,
+        last_executed_at: new Date().toISOString(),
+      })
+      .eq("id", wf.id);
+
+    res.json({ workflow: wf, execution: exec });
+  } catch (err) {
+    res.status(500).json({ error: err?.message });
+  }
+});
+
 /* ---------------------------- Site Profiles ---------------------------- */
 
 app.get("/api/sites/:id/profile", async (req, res) => {
@@ -586,35 +918,72 @@ app.get("/api/runs/:id/center-data", async (req, res) => {
     };
 
     // ---- perfResults ----
+    const perfArr = byKind.perf.map((r) => {
+      const s = r.snapshot || {};
+      return {
+        url: r.entities.url,
+        metrics: s.metrics || {},
+        scores: s.scores || {},
+        overallScore: s.overallScore || 0,
+        status: s.status || r.status,
+        issues: s.issues || [],
+        resources: s.resources || { total: { count: 0, size: 0 }, byType: {} },
+      };
+    });
+    const avg = (arr, k) =>
+      arr.length === 0
+        ? 0
+        : Math.round(arr.reduce((a, x) => a + (x.metrics?.[k] || 0), 0) / arr.length);
     const perfResults = {
-      results: byKind.perf.map((r) => {
-        const s = r.snapshot || {};
-        return {
-          url: r.entities.url,
-          metrics: s.metrics || {},
-          scores: s.scores || {},
-          overallScore: s.overallScore || 0,
-          status: s.status || r.status,
-          issues: s.issues || [],
-          resources: s.resources || { total: { count: 0, size: 0 }, byType: {} },
-        };
-      }),
-      summary: null,
+      results: perfArr,
+      summary: {
+        total: perfArr.length,
+        good: perfArr.filter((r) => r.status === "good").length,
+        needsImprovement: perfArr.filter((r) => r.status === "needs-improvement").length,
+        poor: perfArr.filter((r) => r.status === "poor").length,
+        errors: perfArr.filter((r) => r.status === "error").length,
+        averageScore:
+          perfArr.length === 0
+            ? 0
+            : Math.round(
+                perfArr.reduce((a, r) => a + (r.overallScore || 0), 0) / perfArr.length
+              ),
+        averageMetrics: {
+          LCP: avg(perfArr, "LCP"),
+          FCP: avg(perfArr, "FCP"),
+          CLS: parseFloat(
+            (
+              perfArr.reduce((a, r) => a + (r.metrics?.CLS || 0), 0) /
+              Math.max(perfArr.length, 1)
+            ).toFixed(3)
+          ),
+          TTFB: avg(perfArr, "TTFB"),
+          PageSize: avg(perfArr, "PageSize"),
+        },
+      },
+      thresholds: {},
     };
 
     // ---- respResults ----
+    const respArr = byKind.responsive.map((r) => {
+      const s = r.snapshot || {};
+      return {
+        url: r.entities.url,
+        status: s.status || r.status,
+        issues: s.issues || [],
+        screenshots: s.screenshots || {},
+        viewports: s.viewports || {},
+      };
+    });
     const respResults = {
-      results: byKind.responsive.map((r) => {
-        const s = r.snapshot || {};
-        return {
-          url: r.entities.url,
-          status: s.status || r.status,
-          issues: s.issues || [],
-          screenshots: s.screenshots || {},
-          viewports: s.viewports || {},
-        };
-      }),
-      summary: null,
+      results: respArr,
+      summary: {
+        total: respArr.length,
+        passed: respArr.filter((r) => r.status === "pass").length,
+        warnings: respArr.filter((r) => r.status === "warning").length,
+        failed: respArr.filter((r) => r.status === "fail").length,
+        errors: respArr.filter((r) => r.status === "error").length,
+      },
       viewportsTested: ["mobile", "tablet", "desktop"],
     };
 
@@ -652,8 +1021,48 @@ app.get("/api/runs/:id/center-data", async (req, res) => {
       })),
     };
 
+    // ---- detectedWorkflows (template + legacy workflow entities) ----
+    const detectedWorkflows = byKind.workflow.map((r) => {
+      const s = r.snapshot || {};
+      const execStatus = s.execStatus || r.status; // 'passed' | 'failed' | 'inconclusive' | 'pass' | 'fail'
+      const normalized =
+        execStatus === "pass" || execStatus === "passed"
+          ? "passed"
+          : execStatus === "fail" || execStatus === "failed"
+          ? "failed"
+          : execStatus === "inconclusive"
+          ? "inconclusive"
+          : "error";
+      return {
+        id: `entity-${r.entities.id}`,
+        type: s.type || "workflow",
+        name: s.name || r.entities.label || "Workflow",
+        description: s.description || "",
+        available: true,
+        confidence: s.confidence ?? (s.execConfidence ? Math.round(s.execConfidence * 100) : 80),
+        reason: r.reason || "",
+        pageUrl: s.pageUrl || r.entities.url || null,
+        pageTitle: null,
+        fields: (s.steps || []).map((st) => st.description || st.action).filter(Boolean).slice(0, 6),
+        steps: (s.steps || []).map((st, i) => ({
+          index: st.index || i + 1,
+          action: st.action || "",
+          selector: st.selector || "",
+          value: st.value || "",
+          description: st.description || "",
+        })),
+        // Extra metadata for displaying last execution status (frontend may ignore)
+        lastExecution: {
+          status: normalized,
+          reason: r.reason || null,
+          ranAt: r.created_at,
+        },
+      };
+    });
+
     res.json({
       runId: Number(runId),
+      siteId: run.site_id,
       url: baseUrl,
       summary: run.summary,
       crawlResult,
@@ -662,6 +1071,7 @@ app.get("/api/runs/:id/center-data", async (req, res) => {
       linkResults,
       perfResults,
       respResults,
+      detectedWorkflows,
     });
   } catch (err) {
     console.error("[API] center-data failed:", err?.message);

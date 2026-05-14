@@ -1,6 +1,6 @@
 import { chromium } from "playwright";
 import { callGroq } from "./aiClient.js";
-import { launchBrowser } from "../browser.js";
+import { launchBrowser, attachDialogHandler } from "../browser.js";
 
 /**
  * AI-Powered Form Tester Service
@@ -493,7 +493,8 @@ async function testFormPage(browser, formPage, customPlan = null, dedupContext =
     });
     
     page = await context.newPage();
-    
+    attachDialogHandler(page, "Form");
+
     // Set longer timeout for navigation
     page.setDefaultTimeout(30000);
     

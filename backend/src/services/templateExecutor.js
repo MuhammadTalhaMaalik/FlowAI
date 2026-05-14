@@ -1,4 +1,4 @@
-import { launchBrowser } from "../browser.js";
+import { launchBrowser, attachDialogHandler } from "../browser.js";
 import { selectorLibraryFor, GENERIC_LIBRARY } from "./workflowTemplates.js";
 import { dismissBlockingOverlays } from "./formTester.js";
 import { callGemini } from "./aiGemini.js";
@@ -20,7 +20,7 @@ import { callGemini } from "./aiGemini.js";
 const MAX_AI_FALLBACKS = 3;
 const NAV_TIMEOUT = 30000;
 
-function urlFor(role, profile, baseUrl) {
+function urlFor(role, profile) {
   const entry = profile?.pages_by_role?.[role];
   if (entry?.url) return entry.url;
   return null;
@@ -28,25 +28,30 @@ function urlFor(role, profile, baseUrl) {
 
 function resolveNavigation(stepTo, profile, baseUrl) {
   if (!stepTo) return null;
-  // role lookup
+  // Try in order of preference:
+  //   1. primary role  →  2. primary urlPath  →  3. fallback role  →  4. fallback urlPath
+  // First non-null URL wins. This lets templates declare a chain like
+  //   to: { role: "account", urlPath: "/signup", fallback: { urlPath: "/login" } }
+  // and gracefully degrade.
+  const candidates = [];
   if (stepTo.role) {
-    const u = urlFor(stepTo.role, profile, baseUrl);
-    if (u) return u;
+    const u = urlFor(stepTo.role, profile);
+    if (u) candidates.push(u);
   }
-  // fallback role
-  if (stepTo.fallback?.role) {
-    const u = urlFor(stepTo.fallback.role, profile, baseUrl);
-    if (u) return u;
-  }
-  // raw urlPath against base
   if (stepTo.urlPath) {
-    try {
-      return new URL(stepTo.urlPath, baseUrl).toString();
-    } catch {
-      return null;
-    }
+    try { candidates.push(new URL(stepTo.urlPath, baseUrl).toString()); } catch {}
   }
-  return baseUrl;
+  if (stepTo.fallback?.role) {
+    const u = urlFor(stepTo.fallback.role, profile);
+    if (u) candidates.push(u);
+  }
+  if (stepTo.fallback?.urlPath) {
+    try { candidates.push(new URL(stepTo.fallback.urlPath, baseUrl).toString()); } catch {}
+  }
+  if (stepTo.url) {
+    candidates.push(stepTo.url);
+  }
+  return candidates[0] || baseUrl;
 }
 
 async function tryStrategy(page, selectorList) {
@@ -63,6 +68,66 @@ async function tryStrategy(page, selectorList) {
     }
   }
   return null;
+}
+
+/**
+ * Click common hamburger / sidebar toggles to reveal nav items that are
+ * hidden by default (collapsed sidebars, mobile menus, dropdowns). Used when
+ * the click step can't find a visible element matching its strategy — these
+ * targets are often present in DOM but tucked away.
+ *
+ * Returns true if it clicked any opener.
+ */
+async function tryRevealHiddenMenus(page) {
+  try {
+    const result = await page.evaluate(() => {
+      // Combined heuristics for "menu open" controls across major UI libraries
+      // (Material, Bootstrap, Wikipedia's Vector, generic site nav, etc.).
+      const candidates = Array.from(
+        document.querySelectorAll([
+          'button[aria-label*="menu" i]:not([aria-expanded="true"])',
+          'button[aria-label*="navigation" i]:not([aria-expanded="true"])',
+          'button[aria-controls]:not([aria-expanded="true"])',
+          'button[aria-haspopup="menu"]:not([aria-expanded="true"])',
+          '[class*="hamburger" i]',
+          '[class*="menu-toggle" i]',
+          '[class*="sidebar-toggle" i]',
+          '[class*="nav-toggle" i]',
+          'button[data-toggle="dropdown"]',
+          'button[data-bs-toggle="dropdown"]',
+          // Wikipedia Vector skin: the sidebar uses a checkbox input as the toggle
+          'input[type="checkbox"][id*="menu" i]',
+          'input[type="checkbox"][id*="dropdown" i]',
+          // Generic <details> elements work as native disclosure widgets
+          'details:not([open]) > summary',
+        ].join(", "))
+      );
+      let clicked = 0;
+      for (const el of candidates.slice(0, 4)) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+        try {
+          // Checkboxes need to be toggled; their associated label is what's visible
+          if (el.tagName === "INPUT" && el.type === "checkbox") {
+            const label = el.id ? document.querySelector(`label[for="${el.id}"]`) : null;
+            if (label) { label.click(); clicked++; continue; }
+            el.click();
+            clicked++;
+          } else {
+            el.click();
+            clicked++;
+          }
+        } catch {}
+      }
+      return clicked;
+    });
+    if (result > 0) {
+      console.log(`[Template]   revealed ${result} hidden menu(s) before retry`);
+      await page.waitForTimeout(500);
+      return true;
+    }
+  } catch {}
+  return false;
 }
 
 /**
@@ -144,6 +209,85 @@ Respond with ONLY this JSON:
   }
 }
 
+/**
+ * Recursive assertion evaluator. Supports:
+ *   urlContains:    full URL (incl. query) contains substring (case-insensitive)
+ *   urlNotContains: URL does NOT contain substring
+ *   textContains:   page innerText contains substring (case-insensitive)
+ *   anyOf:          array of conditions; passes if ANY one passes
+ *   allOf:          array of conditions; passes only if ALL pass
+ */
+async function evaluateAssert(page, expect) {
+  if (!expect || typeof expect !== "object") return { ok: true };
+
+  if (Array.isArray(expect.anyOf)) {
+    const failures = [];
+    for (const cond of expect.anyOf) {
+      const r = await evaluateAssert(page, cond);
+      if (r.ok) return { ok: true, matched: cond };
+      failures.push(r.reason);
+    }
+    return { ok: false, reason: `None of ${expect.anyOf.length} conditions matched (${failures.join("; ")})` };
+  }
+
+  if (Array.isArray(expect.allOf)) {
+    for (const cond of expect.allOf) {
+      const r = await evaluateAssert(page, cond);
+      if (!r.ok) return r;
+    }
+    return { ok: true };
+  }
+
+  const rawUrl = page.url();
+  const url = rawUrl.toLowerCase();
+
+  // Special case: chrome-error means the browser hit an unrecoverable navigation
+  // failure (WAF blocked, bad redirect, network error). Report it specifically
+  // so users can distinguish "site blocked us" from "wrong selectors".
+  if (url.startsWith("chrome-error://")) {
+    return {
+      ok: false,
+      reason:
+        "Browser hit a navigation error page after the previous step — the site likely blocked the request (WAF / anti-bot) or returned an invalid redirect.",
+    };
+  }
+
+  if (expect.urlContains) {
+    const needle = String(expect.urlContains).toLowerCase();
+    if (!url.includes(needle)) {
+      return { ok: false, reason: `URL "${rawUrl}" missing "${expect.urlContains}"` };
+    }
+  }
+  if (expect.urlNotContains) {
+    const needle = String(expect.urlNotContains).toLowerCase();
+    if (url.includes(needle)) {
+      return { ok: false, reason: `URL still contains "${expect.urlNotContains}"` };
+    }
+  }
+  if (expect.textContains) {
+    // Collect text from body PLUS dedicated alert/toast/notification elements.
+    // Many sites show success messages in transient toasts that may not appear
+    // in plain innerText if they're rendered into a separate fixed-position
+    // container or stripped from accessible text by ARIA attributes.
+    const text = (await page.evaluate(() => {
+      const body = document.body?.innerText || "";
+      const alerts = Array.from(
+        document.querySelectorAll(
+          '[class*="alert" i], [class*="toast" i], [class*="notification" i], [class*="success" i], [role="alert"], [role="status"]'
+        )
+      )
+        .map((el) => el.textContent || "")
+        .join(" ");
+      return `${body} ${alerts}`;
+    })).toLowerCase();
+    const needle = String(expect.textContains).toLowerCase();
+    if (!text.includes(needle)) {
+      return { ok: false, reason: `Page text missing "${expect.textContains}"` };
+    }
+  }
+  return { ok: true };
+}
+
 async function runStep(page, step, ctx) {
   const result = {
     id: step.id,
@@ -197,14 +341,48 @@ async function runStep(page, step, ctx) {
       }
 
       case "click": {
-        let hit = await resolveStrategy(page, step.strategy, ctx);
+        let hit = null;
+
+        // Path 1: AI-generated / user-defined steps carry a direct CSS selector.
+        if (step.selector) {
+          hit = await tryStrategy(page, [step.selector]);
+          if (hit) hit.source = "direct";
+        }
+
+        // Path 2: Templated steps reference a named strategy → look up in the
+        // platform + generic selector libraries.
+        if (!hit && step.strategy) {
+          hit = await resolveStrategy(page, step.strategy, ctx);
+        }
+
+        // Recovery: if nothing visible matched, the target may be hidden inside
+        // a collapsed sidebar / hamburger menu. Click common menu openers and
+        // retry once before falling back to AI.
+        if (!hit) {
+          const revealed = await tryRevealHiddenMenus(page);
+          if (revealed) {
+            if (step.selector) {
+              hit = await tryStrategy(page, [step.selector]);
+              if (hit) hit.source = "direct-after-reveal";
+            }
+            if (!hit && step.strategy) {
+              hit = await resolveStrategy(page, step.strategy, ctx);
+              if (hit) hit.source = hit.source ? `${hit.source}-after-reveal` : "after-reveal";
+            }
+          }
+        }
 
         // AI fallback ONLY for required steps. Optional steps (e.g. variant
         // pickers on products that don't have one) should skip silently rather
         // than burn an AI call on a random element.
+        const strategyLabel = step.strategy || step.selector || "click target";
         if (!hit && !step.optional && ctx.aiBudget > 0) {
           ctx.aiBudget--;
-          const aiSel = await aiResolveAction(page, `Click the element for strategy "${step.strategy}"`, "click");
+          const aiSel = await aiResolveAction(
+            page,
+            step.description || `Click the element for "${strategyLabel}"`,
+            "click"
+          );
           if (aiSel) {
             const tried = await tryStrategy(page, [aiSel]);
             if (tried) {
@@ -219,21 +397,47 @@ async function runStep(page, step, ctx) {
         if (!hit) {
           if (step.optional) {
             result.status = "skipped";
-            result.error = `Optional target not found (${step.strategy})`;
+            result.error = `Optional target not found (${strategyLabel})`;
             break;
           }
           result.status = "fail";
-          result.error = `No selector matched for strategy "${step.strategy}"`;
+          result.error = `No selector matched for "${strategyLabel}"`;
           break;
         }
 
-        try {
-          await hit.handle.scrollIntoViewIfNeeded({ timeout: 2000 });
-        } catch {}
-        try {
-          await hit.handle.click({ timeout: 5000 });
-        } catch {
-          await hit.handle.click({ force: true });
+        // Resilient click: prefer selector-based click so Playwright re-resolves
+        // each attempt. Element handles go stale if the page starts navigating
+        // (link preload, redirect) between resolve and click.
+        const clickSel = hit.selector;
+        let clicked = false;
+        let clickErr = null;
+        for (const opts of [{ timeout: 5000 }, { force: true, timeout: 5000 }]) {
+          try {
+            await page.click(clickSel, opts);
+            clicked = true;
+            break;
+          } catch (err) {
+            clickErr = err;
+            // If context died (navigation started), give the new page a moment
+            // and let the next iteration retry. Otherwise keep trying.
+            try { await page.waitForTimeout(400); } catch {}
+          }
+        }
+        if (!clicked) {
+          // Last resort: try via handle (handle may have a fresh reference
+          // because resolveStrategy queried the page, and the page may have
+          // settled now).
+          try {
+            await hit.handle.click({ force: true, timeout: 3000 });
+            clicked = true;
+          } catch (err) {
+            clickErr = err;
+          }
+        }
+        if (!clicked) {
+          result.status = "error";
+          result.error = clickErr?.message || "click failed";
+          break;
         }
         result.status = "pass";
         result.selectorUsed = hit.selector;
@@ -306,22 +510,37 @@ async function runStep(page, step, ctx) {
       }
 
       case "assert": {
-        const { urlContains, textContains } = step.expect || {};
-        const url = page.url();
-        if (urlContains && !url.includes(urlContains)) {
-          result.status = "fail";
-          result.error = `Expected URL to contain "${urlContains}" but got ${url}`;
-          break;
-        }
-        if (textContains) {
-          const text = await page.evaluate(() => document.body?.innerText || "");
-          if (!text.toLowerCase().includes(textContains.toLowerCase())) {
-            result.status = "fail";
-            result.error = `Expected page text to contain "${textContains}"`;
-            break;
+        // Tight polling loop — 30 attempts × 200ms = 6 seconds total.
+        // Aggressive polling catches transient success banners that some sites
+        // show for as little as 1-2 seconds before fading out. The wider window
+        // also tolerates slow AJAX responses without being slow on the happy path.
+        const maxAttempts = 30;
+        const pollIntervalMs = 200;
+        let evalResult = { ok: false, reason: "no attempts" };
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          evalResult = await evaluateAssert(page, step.expect || {});
+          if (evalResult.ok) break;
+          if (attempt < maxAttempts - 1) {
+            await page.waitForTimeout(pollIntervalMs);
           }
         }
+        if (!evalResult.ok) {
+          // Diagnostic: dump a short sample of the actual page text so we
+          // can see WHY the assertion didn't match (form didn't submit?
+          // banner in an iframe? site uses a toast that disappears?).
+          try {
+            const sample = (await page.evaluate(() => document.body?.innerText || ""))
+              .replace(/\s+/g, " ")
+              .slice(0, 500);
+            console.log(`[Template]   assert-fail page-text-sample: "${sample}"`);
+            console.log(`[Template]   assert-fail page-url: ${page.url()}`);
+          } catch {}
+          result.status = "fail";
+          result.error = evalResult.reason || "assertion failed";
+          break;
+        }
         result.status = "pass";
+        result.matched = evalResult.matched;
         break;
       }
 
@@ -370,6 +589,7 @@ export async function executeTemplate(template, profile, baseUrl) {
     });
     const page = await browserCtx.newPage();
     page.setDefaultTimeout(20000);
+    attachDialogHandler(page, "Template");
 
     for (const step of template.steps) {
       const r = await runStep(page, step, ctx);

@@ -49,6 +49,22 @@ function findChromeExe() {
  *   2. Bundled Chromium via explicit executablePath — works around missing headless_shell
  *   3. Default Playwright launch — last resort
  */
+/**
+ * Attach a default dialog handler that auto-accepts native browser dialogs
+ * (alert / confirm / prompt / beforeunload). Many forms throw a confirm()
+ * before submission; without this the form hangs and tests false-fail.
+ */
+export function attachDialogHandler(page, tag = "") {
+  page.on("dialog", async (dialog) => {
+    try {
+      const t = dialog.type();
+      const msg = (dialog.message() || "").slice(0, 80);
+      console.log(`[Dialog${tag ? `:${tag}` : ""}] auto-accept ${t} — "${msg}"`);
+      await dialog.accept();
+    } catch {}
+  });
+}
+
 export async function launchBrowser(options = {}) {
   const { headless = true, ...rest } = options;
 

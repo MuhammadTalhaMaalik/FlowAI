@@ -251,6 +251,12 @@ type DetectedWorkflow = {
   pageTitle: string | null;
   fields?: string[]; // Field names for display
   steps: WorkflowStep[];
+  // Set when this workflow comes from a tracked run (vs. live discovery)
+  lastExecution?: {
+    status: "passed" | "failed" | "inconclusive" | "error";
+    reason: string | null;
+    ranAt?: string;
+  };
 };
 
 type WorkflowDiscoveryResponse = {
@@ -291,6 +297,71 @@ export default function FlowGenerator() {
   const [trackedRunLoading, setTrackedRunLoading] = useState(false);
   const [loadedRunId, setLoadedRunId] = useState<number | null>(null);
   const [loadedRunLoading, setLoadedRunLoading] = useState(false);
+  const [currentSiteId, setCurrentSiteId] = useState<number | null>(null);
+
+  // Custom workflow builder state
+  type CustomStep = {
+    id: string;
+    type: string;
+    description: string;
+    selector?: string;
+    value?: string;
+    duration?: number;
+    key?: string;
+    to?: { urlPath?: string };
+    expect?: { urlContains?: string; textContains?: string };
+    waitAfter?: number;
+  };
+  type SavedCustomWorkflow = {
+    id: number;
+    name: string;
+    goal: string;
+    start_url: string | null;
+    steps: CustomStep[];
+    last_status: string | null;
+    last_executed_at: string | null;
+  };
+  const [customWorkflows, setCustomWorkflows] = useState<SavedCustomWorkflow[]>([]);
+  const [customDialogOpen, setCustomDialogOpen] = useState(false);
+  const [customName, setCustomName] = useState("");
+  const [customGoal, setCustomGoal] = useState("");
+  const [customStartUrl, setCustomStartUrl] = useState("");
+  const [customGenerating, setCustomGenerating] = useState(false);
+  const [customSaving, setCustomSaving] = useState(false);
+  const [customGeneratedSteps, setCustomGeneratedSteps] = useState<CustomStep[] | null>(null);
+  const [customError, setCustomError] = useState<string | null>(null);
+  const [runningCustomId, setRunningCustomId] = useState<number | null>(null);
+  const [customRunResults, setCustomRunResults] = useState<Map<number, { status: string; reason?: string }>>(new Map());
+
+  // Auto-discovered workflows (templates + AI) for the loaded site
+  type DiscoveredWorkflow = {
+    id: string;
+    type: string;
+    name: string;
+    description: string;
+    source: "template" | "ai";
+    platform: string | null;
+    startUrl: string;
+    steps: CustomStep[];
+    stepCount: number | null;
+    confidence: number;
+    goal?: string;
+  };
+  const [discoveredWorkflows, setDiscoveredWorkflows] = useState<DiscoveredWorkflow[]>([]);
+  const [discoveringWorkflows, setDiscoveringWorkflows] = useState(false);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [runningDiscoveredId, setRunningDiscoveredId] = useState<string | null>(null);
+  const [discoveredRunResults, setDiscoveredRunResults] = useState<Map<string, { status: string; reason?: string }>>(new Map());
+
+  // Step preview / edit dialog state
+  const [previewWorkflow, setPreviewWorkflow] = useState<DiscoveredWorkflow | null>(null);
+  const [previewSteps, setPreviewSteps] = useState<CustomStep[]>([]);
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  // Per-site credentials
+  const [siteCredentials, setSiteCredentials] = useState<{ email?: string; password?: string; name?: string }>({});
+  const [credsSaving, setCredsSaving] = useState(false);
+  const [credsSaved, setCredsSaved] = useState(false);
   const [crawlResult, setCrawlResult] = useState<CrawlResult | null>(null);
   const [formDetection, setFormDetection] = useState<FormDetectionResult | null>(null);
   const [pipelineStep, setPipelineStep] = useState<string | null>(null);
@@ -495,6 +566,7 @@ export default function FlowGenerator() {
         throw new Error(data?.error || `Failed to load run ${runId}`);
       }
       setLoadedRunId(runId);
+      if (data.siteId) setCurrentSiteId(data.siteId);
       if (data.url) setUrl(data.url);
       if (data.crawlResult) setCrawlResult(data.crawlResult);
       if (data.formDetection) setFormDetection(data.formDetection);
@@ -506,6 +578,10 @@ export default function FlowGenerator() {
       if (data.linkResults) setLinkResults(data.linkResults);
       if (data.perfResults) setPerfResults(data.perfResults);
       if (data.respResults) setRespResults(data.respResults);
+      if (Array.isArray(data.detectedWorkflows)) {
+        setDetectedWorkflows(data.detectedWorkflows);
+        setPagesScanned(data.crawlResult?.totalPages || data.detectedWorkflows.length);
+      }
       // Preselect the URLs that were actually tested so the existing per-page UI doesn't look empty
       if (data.crawlResult?.results) {
         setSelectedUrls(new Set(data.crawlResult.results.slice(0, 5).map((p: { url: string }) => p.url)));
@@ -515,6 +591,326 @@ export default function FlowGenerator() {
       setError(err?.message || "Failed to load tracked run");
     } finally {
       setLoadedRunLoading(false);
+    }
+  };
+
+  // ---- Custom workflow handlers ----
+  const fetchCustomWorkflows = async (siteId: number) => {
+    try {
+      const resp = await fetch(`${API_BASE}/sites/${siteId}/workflows`);
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error || "Failed to load custom workflows");
+      setCustomWorkflows(data.workflows || []);
+    } catch (e) {
+      console.error("[FlowAI] fetch custom workflows failed:", (e as Error).message);
+    }
+  };
+
+  const fetchDiscoveredWorkflows = async (siteId: number) => {
+    setDiscoveringWorkflows(true);
+    setDiscoverError(null);
+    try {
+      const resp = await fetch(`${API_BASE}/sites/${siteId}/workflows/discover`);
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error || "Failed to discover workflows");
+      setDiscoveredWorkflows(data.workflows || []);
+    } catch (e) {
+      setDiscoverError((e as Error).message);
+    } finally {
+      setDiscoveringWorkflows(false);
+    }
+  };
+
+  const fetchSiteCredentials = async (siteId: number) => {
+    try {
+      const resp = await fetch(`${API_BASE}/sites/${siteId}/credentials`);
+      const data = await resp.json();
+      if (resp.ok) setSiteCredentials(data || {});
+    } catch {}
+  };
+
+  const saveCredentials = async () => {
+    if (!currentSiteId) return;
+    setCredsSaving(true);
+    setCredsSaved(false);
+    try {
+      const resp = await fetch(`${API_BASE}/sites/${currentSiteId}/credentials`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(siteCredentials),
+      });
+      if (resp.ok) {
+        setCredsSaved(true);
+        setTimeout(() => setCredsSaved(false), 2000);
+      }
+    } finally {
+      setCredsSaving(false);
+    }
+  };
+
+  useEffect(() => {
+    if (currentSiteId) {
+      fetchCustomWorkflows(currentSiteId);
+      fetchDiscoveredWorkflows(currentSiteId);
+      fetchSiteCredentials(currentSiteId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentSiteId]);
+
+  // Open the preview/edit dialog for a workflow. For AI workflows without
+  // pre-generated steps, generate them first so the user can inspect/edit.
+  const openWorkflowPreview = async (wf: DiscoveredWorkflow) => {
+    setPreviewWorkflow(wf);
+    if (wf.steps && wf.steps.length > 0) {
+      setPreviewSteps(wf.steps.map((s) => ({ ...s })));
+      return;
+    }
+    // AI workflow with no steps yet → generate them now
+    if (!currentSiteId) return;
+    setPreviewLoading(true);
+    setPreviewSteps([]);
+    try {
+      const resp = await fetch(`${API_BASE}/sites/${currentSiteId}/workflows/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          goal: wf.goal || wf.description || wf.name,
+          startUrl: wf.startUrl,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error || "Failed to generate steps");
+      setPreviewSteps((data.steps || []).map((s: CustomStep) => ({ ...s })));
+      // Cache the generated steps onto the workflow so future Run is instant
+      setDiscoveredWorkflows((prev) =>
+        prev.map((w) => (w.id === wf.id ? { ...w, steps: data.steps, stepCount: data.steps.length } : w))
+      );
+    } catch (e) {
+      setDiscoverError((e as Error).message);
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const updatePreviewStepValue = (idx: number, field: "value" | "duration" | "description", newValue: string) => {
+    setPreviewSteps((prev) =>
+      prev.map((s, i) =>
+        i === idx ? { ...s, [field]: field === "duration" ? Number(newValue) || 0 : newValue } : s
+      )
+    );
+  };
+
+  const handleRunFromPreview = async () => {
+    if (!previewWorkflow || !currentSiteId) return;
+    const wf = previewWorkflow;
+    setPreviewWorkflow(null); // close dialog
+    setRunningDiscoveredId(wf.id);
+    setDiscoveredRunResults((prev) => {
+      const next = new Map(prev);
+      next.delete(wf.id);
+      return next;
+    });
+    try {
+      const resp = await fetch(`${API_BASE}/sites/${currentSiteId}/workflows/run-discovered`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: wf.type,
+          name: wf.name,
+          startUrl: wf.startUrl,
+          steps: previewSteps,
+          goal: wf.goal || wf.description || wf.name,
+        }),
+      });
+      const data = await resp.json();
+      if (resp.status === 429) {
+        setDiscoveredRunResults((prev) => {
+          const next = new Map(prev);
+          next.set(wf.id, { status: "quota", reason: data?.error || "Gemini quota hit" });
+          return next;
+        });
+        return;
+      }
+      if (!resp.ok) throw new Error(data?.error || "Run failed");
+      const exec = data.execution || {};
+      setDiscoveredRunResults((prev) => {
+        const next = new Map(prev);
+        next.set(wf.id, {
+          status: exec.status,
+          reason: exec.failedAt ? `Failed at step: ${exec.failedAt}` : undefined,
+        });
+        return next;
+      });
+    } catch (e) {
+      setDiscoveredRunResults((prev) => {
+        const next = new Map(prev);
+        next.set(wf.id, { status: "error", reason: (e as Error).message });
+        return next;
+      });
+    } finally {
+      setRunningDiscoveredId(null);
+    }
+  };
+
+  const handleRunDiscovered = async (wf: DiscoveredWorkflow) => {
+    if (!currentSiteId) return;
+    setRunningDiscoveredId(wf.id);
+    setDiscoveredRunResults((prev) => {
+      const next = new Map(prev);
+      next.delete(wf.id);
+      return next;
+    });
+    try {
+      const resp = await fetch(`${API_BASE}/sites/${currentSiteId}/workflows/run-discovered`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: wf.type,
+          name: wf.name,
+          startUrl: wf.startUrl,
+          steps: wf.steps && wf.steps.length > 0 ? wf.steps : undefined,
+          goal: wf.goal || wf.description || wf.name,
+        }),
+      });
+      const data = await resp.json();
+      if (resp.status === 429) {
+        setDiscoveredRunResults((prev) => {
+          const next = new Map(prev);
+          next.set(wf.id, { status: "quota", reason: data?.error || "Gemini quota hit" });
+          return next;
+        });
+        return;
+      }
+      if (!resp.ok) throw new Error(data?.error || "Run failed");
+      const exec = data.execution || {};
+      setDiscoveredRunResults((prev) => {
+        const next = new Map(prev);
+        next.set(wf.id, {
+          status: exec.status,
+          reason: exec.failedAt ? `Failed at step: ${exec.failedAt}` : undefined,
+        });
+        return next;
+      });
+      // If steps were generated on-the-fly, hydrate them into local state so
+      // a subsequent Run doesn't re-generate.
+      if (data.generatedSteps?.length) {
+        setDiscoveredWorkflows((prev) =>
+          prev.map((w) => (w.id === wf.id ? { ...w, steps: data.generatedSteps, stepCount: data.generatedSteps.length } : w))
+        );
+      }
+    } catch (e) {
+      setDiscoveredRunResults((prev) => {
+        const next = new Map(prev);
+        next.set(wf.id, { status: "error", reason: (e as Error).message });
+        return next;
+      });
+    } finally {
+      setRunningDiscoveredId(null);
+    }
+  };
+
+  const openCustomDialog = () => {
+    setCustomName("");
+    setCustomGoal("");
+    setCustomStartUrl(url || "");
+    setCustomGeneratedSteps(null);
+    setCustomError(null);
+    setCustomDialogOpen(true);
+  };
+
+  const handleGenerateCustomSteps = async () => {
+    if (!currentSiteId) {
+      setCustomError("Run a tracked test first so we know which site to attach the workflow to.");
+      return;
+    }
+    if (!customGoal.trim() || !customStartUrl.trim()) {
+      setCustomError("Goal and starting URL are required.");
+      return;
+    }
+    setCustomError(null);
+    setCustomGenerating(true);
+    setCustomGeneratedSteps(null);
+    try {
+      const resp = await fetch(`${API_BASE}/sites/${currentSiteId}/workflows/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ goal: customGoal.trim(), startUrl: customStartUrl.trim() }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error || "AI generation failed");
+      setCustomGeneratedSteps(data.steps || []);
+    } catch (e) {
+      setCustomError((e as Error).message);
+    } finally {
+      setCustomGenerating(false);
+    }
+  };
+
+  const handleSaveCustomWorkflow = async () => {
+    if (!currentSiteId || !customGeneratedSteps?.length) return;
+    if (!customName.trim()) {
+      setCustomError("Give the workflow a name.");
+      return;
+    }
+    setCustomSaving(true);
+    setCustomError(null);
+    try {
+      const resp = await fetch(`${API_BASE}/sites/${currentSiteId}/workflows`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: customName.trim(),
+          goal: customGoal.trim(),
+          startUrl: customStartUrl.trim(),
+          steps: customGeneratedSteps,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error || "Save failed");
+      setCustomWorkflows((prev) => [data, ...prev]);
+      setCustomDialogOpen(false);
+    } catch (e) {
+      setCustomError((e as Error).message);
+    } finally {
+      setCustomSaving(false);
+    }
+  };
+
+  const handleRunCustomWorkflow = async (wf: SavedCustomWorkflow) => {
+    setRunningCustomId(wf.id);
+    try {
+      const resp = await fetch(`${API_BASE}/workflows/${wf.id}/execute`, { method: "POST" });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error || "Execute failed");
+      const exec = data.execution || {};
+      setCustomRunResults((prev) => {
+        const next = new Map(prev);
+        next.set(wf.id, { status: exec.status, reason: exec.failedAt ? `Failed at: ${exec.failedAt}` : undefined });
+        return next;
+      });
+      if (currentSiteId) fetchCustomWorkflows(currentSiteId);
+    } catch (e) {
+      setCustomRunResults((prev) => {
+        const next = new Map(prev);
+        next.set(wf.id, { status: "error", reason: (e as Error).message });
+        return next;
+      });
+    } finally {
+      setRunningCustomId(null);
+    }
+  };
+
+  const handleDeleteCustomWorkflow = async (wf: SavedCustomWorkflow) => {
+    if (!confirm(`Delete "${wf.name}"?`)) return;
+    try {
+      const resp = await fetch(`${API_BASE}/workflows/${wf.id}`, { method: "DELETE" });
+      if (!resp.ok) {
+        const data = await resp.json();
+        throw new Error(data?.error || "Delete failed");
+      }
+      setCustomWorkflows((prev) => prev.filter((w) => w.id !== wf.id));
+    } catch (e) {
+      console.error((e as Error).message);
     }
   };
 
@@ -1609,33 +2005,289 @@ export default function FlowGenerator() {
                   )}
                 </TabsContent>
 
-                {/* Workflows - Intelligent Auto-Detection */}
+                {/* Workflows - Auto-discovered, one-click run */}
                 <TabsContent value="workflows" className="space-y-4 pt-4">
                   <div className="flex flex-wrap gap-3 items-center justify-between">
                     <div className="space-y-1">
+                      <h3 className="font-medium">Available workflows</h3>
                       <p className="text-sm text-muted-foreground">
-                        Automatically detect all available workflows on your website (checkout, login, registration, etc.)
+                        {currentSiteId
+                          ? "Auto-detected from the site. Pick any to execute."
+                          : "Run a tracked test first (Run & Track button) so we know which site to analyze."}
                       </p>
                     </div>
-                    <Button 
-                      onClick={handleDiscoverWorkflows} 
-                      disabled={workflowLoading || !url} 
-                      className="gap-2"
-                      size="lg"
-                    >
-                      {workflowLoading ? (
-                        <>
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                          Analyzing...
-                        </>
-                      ) : (
-                        <>
-                          <Sparkles className="h-4 w-4" />
-                          Detect All Workflows
-                        </>
-                      )}
-                    </Button>
+                    <div className="flex gap-2">
+                      <Button
+                        variant="outline"
+                        onClick={() => currentSiteId && fetchDiscoveredWorkflows(currentSiteId)}
+                        disabled={!currentSiteId || discoveringWorkflows}
+                      >
+                        {discoveringWorkflows ? (
+                          <>
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                            Discovering…
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="h-4 w-4" />
+                            Refresh
+                          </>
+                        )}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={openCustomDialog}
+                        disabled={!currentSiteId}
+                        title="Advanced: describe a custom workflow in plain English"
+                      >
+                        Advanced: build a custom one
+                      </Button>
+                    </div>
                   </div>
+
+                  {/* Credentials card — used by auth-related templates */}
+                  {currentSiteId && (
+                    <Card className="border-dashed">
+                      <CardContent className="pt-6 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <div>
+                            <h4 className="text-sm font-medium">Site credentials (optional)</h4>
+                            <p className="text-xs text-muted-foreground">
+                              Provide real credentials if you have an account here — login + post-auth workflows will use them. If empty, signup workflows generate random test data and reuse those creds for login.
+                            </p>
+                          </div>
+                          {credsSaved && (
+                            <Badge variant="outline" className="bg-success/10 text-success border-success/30">
+                              Saved
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                          <Input
+                            placeholder="Email"
+                            value={siteCredentials.email || ""}
+                            onChange={(e) => setSiteCredentials((c) => ({ ...c, email: e.target.value }))}
+                          />
+                          <Input
+                            type="password"
+                            placeholder="Password"
+                            value={siteCredentials.password || ""}
+                            onChange={(e) => setSiteCredentials((c) => ({ ...c, password: e.target.value }))}
+                          />
+                          <Input
+                            placeholder="Display name (optional)"
+                            value={siteCredentials.name || ""}
+                            onChange={(e) => setSiteCredentials((c) => ({ ...c, name: e.target.value }))}
+                          />
+                        </div>
+                        <Button size="sm" variant="outline" onClick={saveCredentials} disabled={credsSaving}>
+                          {credsSaving ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                          Save credentials
+                        </Button>
+                      </CardContent>
+                    </Card>
+                  )}
+
+                  {discoverError && (
+                    <div className="text-sm text-destructive bg-destructive/10 p-3 rounded-lg">
+                      {discoverError}
+                    </div>
+                  )}
+
+                  {discoveringWorkflows && discoveredWorkflows.length === 0 && (
+                    <Card className="border-dashed">
+                      <CardContent className="py-10 text-center text-muted-foreground space-y-2">
+                        <Loader2 className="h-6 w-6 animate-spin mx-auto" />
+                        <p className="text-sm">Discovering workflows for this site…</p>
+                      </CardContent>
+                    </Card>
+                  )}
+
+                  {!discoveringWorkflows && discoveredWorkflows.length > 0 && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {discoveredWorkflows.map((wf) => {
+                        const runRes = discoveredRunResults.get(wf.id);
+                        const running = runningDiscoveredId === wf.id;
+                        return (
+                          <Card key={wf.id} className="shadow-sm">
+                            <CardHeader className="pb-2">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <CardTitle className="text-base truncate" title={wf.name}>
+                                    {wf.name}
+                                  </CardTitle>
+                                  <CardDescription className="text-xs truncate" title={wf.description}>
+                                    {wf.description || "—"}
+                                  </CardDescription>
+                                </div>
+                                <Badge
+                                  variant="outline"
+                                  className={`text-[10px] shrink-0 ${
+                                    wf.source === "template"
+                                      ? "bg-primary/10 text-primary border-primary/30"
+                                      : "bg-warning/10 text-warning border-warning/30"
+                                  }`}
+                                >
+                                  {wf.source === "template" ? "TEMPLATE" : "AI"}
+                                </Badge>
+                              </div>
+                            </CardHeader>
+                            <CardContent className="space-y-2">
+                              <div className="text-xs text-muted-foreground space-y-0.5">
+                                <div className="truncate" title={wf.startUrl}>
+                                  Start: <span className="font-mono">{wf.startUrl}</span>
+                                </div>
+                                <div>
+                                  {wf.stepCount != null
+                                    ? `${wf.stepCount} step${wf.stepCount === 1 ? "" : "s"}`
+                                    : "Steps generated on first run"}
+                                  {" · confidence "}
+                                  {wf.confidence}%
+                                </div>
+                              </div>
+                              {runRes && (
+                                <Badge
+                                  variant="outline"
+                                  className={
+                                    runRes.status === "pass" || runRes.status === "passed"
+                                      ? "bg-success/10 text-success border-success/30"
+                                      : runRes.status === "fail" || runRes.status === "failed" || runRes.status === "error"
+                                      ? "bg-destructive/10 text-destructive border-destructive/30"
+                                      : "bg-muted text-muted-foreground"
+                                  }
+                                >
+                                  Last run: {runRes.status}
+                                </Badge>
+                              )}
+                              {runRes?.reason && (
+                                <p className="text-xs text-muted-foreground italic truncate" title={runRes.reason}>
+                                  {runRes.reason}
+                                </p>
+                              )}
+                              <div className="flex gap-2">
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="flex-1"
+                                  onClick={() => openWorkflowPreview(wf)}
+                                  disabled={running}
+                                >
+                                  <Eye className="h-3 w-3" />
+                                  Preview / Edit
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  className="flex-1"
+                                  onClick={() => handleRunDiscovered(wf)}
+                                  disabled={running}
+                                >
+                                  {running ? (
+                                    <>
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                      {wf.source === "ai" && (wf.stepCount == null) ? "Gen + run…" : "Running…"}
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Play className="h-3 w-3" />
+                                      Run
+                                    </>
+                                  )}
+                                </Button>
+                              </div>
+                            </CardContent>
+                          </Card>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {!discoveringWorkflows && discoveredWorkflows.length === 0 && currentSiteId && (
+                    <Card className="border-dashed">
+                      <CardContent className="py-10 text-center text-muted-foreground space-y-2">
+                        <p className="text-sm">No workflows discovered for this site.</p>
+                        <p className="text-xs">Try refreshing, or build a custom one via Advanced.</p>
+                      </CardContent>
+                    </Card>
+                  )}
+
+                  {customWorkflows.length > 0 && (
+                    <div className="space-y-3">
+                      <h3 className="font-medium text-sm">Custom workflows ({customWorkflows.length})</h3>
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                        {customWorkflows.map((wf) => {
+                          const runRes = customRunResults.get(wf.id);
+                          const status = runRes?.status || wf.last_status;
+                          return (
+                            <Card key={wf.id} className="shadow-sm">
+                              <CardHeader className="pb-2">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <CardTitle className="text-base truncate" title={wf.name}>
+                                      {wf.name}
+                                    </CardTitle>
+                                    <CardDescription className="text-xs italic truncate" title={wf.goal}>
+                                      {wf.goal}
+                                    </CardDescription>
+                                  </div>
+                                  <Badge variant="outline" className="text-[10px] shrink-0">CUSTOM</Badge>
+                                </div>
+                              </CardHeader>
+                              <CardContent className="space-y-2">
+                                <p className="text-xs text-muted-foreground">
+                                  {wf.steps.length} step{wf.steps.length === 1 ? "" : "s"}
+                                </p>
+                                {status && (
+                                  <Badge
+                                    variant="outline"
+                                    className={
+                                      status === "pass" || status === "passed"
+                                        ? "bg-success/10 text-success border-success/30"
+                                        : status === "fail" || status === "failed" || status === "error"
+                                        ? "bg-destructive/10 text-destructive border-destructive/30"
+                                        : "bg-muted text-muted-foreground"
+                                    }
+                                  >
+                                    Last: {status}
+                                  </Badge>
+                                )}
+                                {runRes?.reason && (
+                                  <p className="text-xs text-muted-foreground italic">{runRes.reason}</p>
+                                )}
+                                <div className="flex gap-2 pt-1">
+                                  <Button
+                                    size="sm"
+                                    className="flex-1"
+                                    onClick={() => handleRunCustomWorkflow(wf)}
+                                    disabled={runningCustomId === wf.id}
+                                  >
+                                    {runningCustomId === wf.id ? (
+                                      <>
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                        Running…
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Play className="h-3 w-3" />
+                                        Run
+                                      </>
+                                    )}
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    onClick={() => handleDeleteCustomWorkflow(wf)}
+                                  >
+                                    Delete
+                                  </Button>
+                                </div>
+                              </CardContent>
+                            </Card>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {workflowError && (
                     <div className="text-sm text-destructive bg-destructive/10 border border-destructive/30 p-3 rounded-lg">
@@ -1657,8 +2309,10 @@ export default function FlowGenerator() {
                     </Card>
                   )}
 
-                  {/* Detected Workflows Grid */}
-                  {!workflowLoading && detectedWorkflows.length > 0 && (
+                  {/* Legacy "Detected Forms" grid — only shown when the new auto-discovery
+                      didn't return any workflows AND nothing is currently being discovered.
+                      Keeps backward compatibility but avoids the duplicate list. */}
+                  {!workflowLoading && detectedWorkflows.length > 0 && discoveredWorkflows.length === 0 && !discoveringWorkflows && (
                     <div className="space-y-4">
                       <div className="flex items-center justify-between">
                         <div>
@@ -1718,6 +2372,30 @@ export default function FlowGenerator() {
                                 <p className="text-xs text-muted-foreground">
                                   {workflow.steps.length} auto-generated steps
                                 </p>
+                              )}
+
+                              {/* Tracked-run execution status */}
+                              {workflow.lastExecution && (
+                                <div className="flex items-center gap-2 text-xs">
+                                  <span className="text-muted-foreground">Last run:</span>
+                                  <Badge
+                                    variant="outline"
+                                    className={
+                                      workflow.lastExecution.status === "passed"
+                                        ? "bg-success/10 text-success border-success/30"
+                                        : workflow.lastExecution.status === "failed" || workflow.lastExecution.status === "error"
+                                        ? "bg-destructive/10 text-destructive border-destructive/30"
+                                        : "bg-warning/10 text-warning border-warning/30"
+                                    }
+                                  >
+                                    {workflow.lastExecution.status}
+                                  </Badge>
+                                  {workflow.lastExecution.reason && (
+                                    <span className="text-muted-foreground italic truncate" title={workflow.lastExecution.reason}>
+                                      {workflow.lastExecution.reason.slice(0, 60)}
+                                    </span>
+                                  )}
+                                </div>
                               )}
 
                               {workflow.steps.length > 0 ? (
@@ -1883,7 +2561,7 @@ export default function FlowGenerator() {
                     </Card>
                   )}
 
-                  {!workflowLoading && detectedWorkflows.length === 0 && (
+                  {!workflowLoading && detectedWorkflows.length === 0 && discoveredWorkflows.length === 0 && !discoveringWorkflows && !currentSiteId && (
                     <Card className="border-dashed">
                       <CardContent className="py-12">
                         <div className="flex flex-col items-center gap-4 text-center">
@@ -2294,6 +2972,216 @@ export default function FlowGenerator() {
                 <Play className="h-4 w-4" />
               )}
               Execute Workflow
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Preview / edit dialog for any discovered workflow */}
+      <Dialog open={!!previewWorkflow} onOpenChange={(open) => !open && setPreviewWorkflow(null)}>
+        <DialogContent className="max-w-3xl max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{previewWorkflow?.name}</DialogTitle>
+            <DialogDescription>
+              {previewWorkflow?.description ||
+                "Preview the steps before running. Edit `value` and `duration` fields inline to customize this run."}
+            </DialogDescription>
+          </DialogHeader>
+
+          {previewLoading && (
+            <div className="flex items-center gap-2 text-sm text-muted-foreground py-4">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Generating steps with AI…
+            </div>
+          )}
+
+          {!previewLoading && previewSteps.length > 0 && (
+            <div className="space-y-2">
+              <p className="text-xs text-muted-foreground">
+                {previewSteps.length} step{previewSteps.length === 1 ? "" : "s"} ·
+                {previewWorkflow?.source === "template" ? " templated" : " AI-generated"} ·
+                starts at <span className="font-mono">{previewWorkflow?.startUrl}</span>
+              </p>
+              <div className="border border-border rounded-lg divide-y divide-border">
+                {previewSteps.map((step, idx) => (
+                  <div key={`${step.id || idx}-${idx}`} className="p-3 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs text-muted-foreground w-6">#{idx + 1}</span>
+                      <Badge variant="outline" className="text-[10px] uppercase">{step.type}</Badge>
+                      <input
+                        className="flex-1 bg-transparent text-sm font-medium border-b border-transparent focus:border-primary outline-none"
+                        value={step.description || ""}
+                        onChange={(e) => updatePreviewStepValue(idx, "description", e.target.value)}
+                        placeholder="(no description)"
+                      />
+                    </div>
+                    <div className="text-xs text-muted-foreground font-mono pl-8 space-y-1">
+                      {step.selector && <div>selector: <span className="text-foreground">{step.selector}</span></div>}
+                      {step.strategy && <div>strategy: <span className="text-foreground">{step.strategy}</span></div>}
+                      {step.to?.urlPath && <div>navigate to: <span className="text-foreground">{step.to.urlPath}</span></div>}
+                      {(step.type === "fill" || step.type === "fillStrategy") && (
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span>value:</span>
+                          <input
+                            className="flex-1 min-w-[200px] bg-background border border-border rounded px-2 py-1 text-foreground"
+                            value={step.value ?? ""}
+                            onChange={(e) => updatePreviewStepValue(idx, "value", e.target.value)}
+                          />
+                        </div>
+                      )}
+                      {step.type === "wait" && (
+                        <div className="flex items-center gap-2">
+                          <span>duration (ms):</span>
+                          <input
+                            type="number"
+                            className="w-32 bg-background border border-border rounded px-2 py-1 text-foreground"
+                            value={step.duration ?? 1000}
+                            onChange={(e) => updatePreviewStepValue(idx, "duration", e.target.value)}
+                          />
+                        </div>
+                      )}
+                      {step.expect?.urlContains && <div>expect URL contains: <span className="text-foreground">{step.expect.urlContains}</span></div>}
+                      {step.expect?.textContains && <div>expect text: <span className="text-foreground">{step.expect.textContains}</span></div>}
+                      {step.expect?.anyOf && (
+                        <div>expect any of: <span className="text-foreground italic">{step.expect.anyOf.length} conditions</span></div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPreviewWorkflow(null)}>Close</Button>
+            <Button
+              onClick={handleRunFromPreview}
+              disabled={previewLoading || previewSteps.length === 0}
+            >
+              <Play className="h-4 w-4" />
+              Run with these steps
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Create Custom Workflow dialog */}
+      <Dialog open={customDialogOpen} onOpenChange={setCustomDialogOpen}>
+        <DialogContent className="max-w-3xl max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Create custom workflow</DialogTitle>
+            <DialogDescription>
+              Describe what you want to test in plain English. AI will analyze the starting page and produce a step list you can review and save.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label htmlFor="cw-name">Workflow name</Label>
+                <Input
+                  id="cw-name"
+                  placeholder="e.g. Password reset"
+                  value={customName}
+                  onChange={(e) => setCustomName(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="cw-url">Starting URL</Label>
+                <Input
+                  id="cw-url"
+                  placeholder="https://example.com/login"
+                  value={customStartUrl}
+                  onChange={(e) => setCustomStartUrl(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="cw-goal">Goal (plain English)</Label>
+              <Textarea
+                id="cw-goal"
+                placeholder="e.g. Test that the password reset link can be requested by submitting a registered email"
+                value={customGoal}
+                onChange={(e) => setCustomGoal(e.target.value)}
+                rows={3}
+              />
+            </div>
+
+            {customError && (
+              <div className="text-sm text-destructive bg-destructive/10 p-3 rounded-lg">
+                {customError}
+              </div>
+            )}
+
+            <div className="flex gap-2">
+              <Button
+                onClick={handleGenerateCustomSteps}
+                disabled={customGenerating || !customGoal.trim() || !customStartUrl.trim()}
+              >
+                {customGenerating ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Generating steps…
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-4 w-4" />
+                    Generate steps with AI
+                  </>
+                )}
+              </Button>
+            </div>
+
+            {customGeneratedSteps && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-sm font-medium">
+                    Generated steps ({customGeneratedSteps.length})
+                  </h4>
+                  <p className="text-xs text-muted-foreground">
+                    Review then save. Steps run via the same self-healing executor.
+                  </p>
+                </div>
+                <div className="border border-border rounded-lg divide-y divide-border max-h-72 overflow-y-auto">
+                  {customGeneratedSteps.map((step, idx) => (
+                    <div key={step.id || idx} className="p-3 space-y-1">
+                      <div className="flex items-center gap-2">
+                        <Badge variant="outline" className="text-[10px] uppercase">{step.type}</Badge>
+                        <span className="text-sm font-medium">{step.description || "(no description)"}</span>
+                      </div>
+                      <div className="text-xs text-muted-foreground font-mono pl-1">
+                        {step.selector && <>selector: {step.selector}</>}
+                        {step.to?.urlPath && <>navigate: {step.to.urlPath}</>}
+                        {step.value !== undefined && step.value !== "" && (
+                          <span> · value: <span className="italic">{String(step.value).slice(0, 60)}</span></span>
+                        )}
+                        {step.duration && <>wait: {step.duration}ms</>}
+                        {step.expect?.urlContains && <>expect URL contains: {step.expect.urlContains}</>}
+                        {step.expect?.textContains && <>expect text: {step.expect.textContains}</>}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCustomDialogOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              onClick={handleSaveCustomWorkflow}
+              disabled={!customGeneratedSteps?.length || customSaving || !customName.trim()}
+            >
+              {customSaving ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Saving…
+                </>
+              ) : (
+                <>Save workflow</>
+              )}
             </Button>
           </DialogFooter>
         </DialogContent>

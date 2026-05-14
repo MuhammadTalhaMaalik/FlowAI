@@ -5,7 +5,9 @@ import { testStandaloneButtons } from "./buttonTester.js";
 import { testLinks } from "./linkTester.js";
 import { testPerformance } from "./performanceTester.js";
 import { testResponsive } from "./responsiveTester.js";
-import { discoverWorkflows, executeWorkflow } from "./workflowEngine.js";
+// (discoverWorkflows / executeWorkflow are no longer auto-invoked by the
+// orchestrator — they're e-com biased. Users can still drive AI-discovered
+// workflows manually from the Workflows tab via /api/sites/:id/workflows/run-discovered.)
 import {
   upsertSite,
   startRun,
@@ -434,33 +436,12 @@ export async function runFullSiteTest({ url, maxPages = 30, trigger = "manual" }
         }
       }
     } else {
-      // Fallback: keyword-based discovery (legacy path) for unknown platforms
-      console.log(`[Orch]   platform=${siteProfile?.platform || "unknown"}, falling back to AI discovery`);
-      try {
-        const discovery = await discoverWorkflows({ url, maxPages: 8 });
-        const detected = (discovery?.detectedWorkflows || []).filter(
-          (w) => (w.confidence ?? 0) >= MIN_WORKFLOW_CONFIDENCE
-        );
-        summary.workflows.discovered = discovery?.detectedWorkflows?.length || 0;
-
-        const toExecute = detected.slice(0, MAX_WORKFLOWS_TO_EXECUTE);
-        for (const wf of toExecute) {
-          if (!wf.steps || wf.steps.length === 0) continue;
-          try {
-            const exec = await executeWorkflow({ url, pageUrl: wf.pageUrl, steps: wf.steps });
-            workflowEntities.push({ ...wf, execution: exec });
-            summary.workflows.executed++;
-            if (exec.status === "passed") summary.workflows.passed++;
-            if (exec.status === "failed") summary.workflows.failed++;
-          } catch (err) {
-            workflowEntities.push({ ...wf, execution: { status: "failed", error: err?.message } });
-            summary.workflows.executed++;
-            summary.workflows.failed++;
-          }
-        }
-      } catch (err) {
-        console.error(`[Orch] workflow stage failed:`, err?.message);
-      }
+      // No applicable templates. Skip auto-execution of workflows during
+      // tracked runs — the legacy keyword discovery is e-com biased and
+      // produces nonsense workflows (e.g. "checkout" on Wikipedia articles).
+      // Users can still pick AI-discovered workflows manually from the
+      // Workflows tab, which uses the smarter `aiDiscoverWorkflows` path.
+      console.log(`[Orch]   platform=${siteProfile?.platform || "unknown"} — no templates apply, skipping auto-workflow execution. Open the Workflows tab to manually pick AI-discovered workflows.`);
     }
     await persistWorkflowResults(run.id, site.id, workflowEntities);
 
